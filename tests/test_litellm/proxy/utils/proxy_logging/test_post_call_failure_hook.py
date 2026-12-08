@@ -4,15 +4,17 @@ and ``_handle_logging_proxy_only_error``."""
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from datetime import datetime
+from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
 
 import litellm
+from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.proxy._types import AlertType, ProxyErrorTypes
+from litellm.proxy._types import AlertType, ProxyErrorTypes, UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
 
 
@@ -47,12 +49,17 @@ def test_is_proxy_only_llm_api_truth_table(proxy_logging):
             error_type=ProxyErrorTypes.auth_error,
             route="/chat/completions",
         ),
+        "guardrail_raised_on_llm_route": proxy_logging._is_proxy_only_llm_api_error(
+            original_exception=GuardrailRaisedException(guardrail_name="g", message="blocked"),
+            route="/chat/completions",
+        ),
     }
     assert snapshot == {
         "no_route": False,
         "non_llm_route": False,
         "http_on_llm_route": True,
         "auth_short_circuit": True,
+        "guardrail_raised_on_llm_route": True,
     }
 
 
@@ -150,6 +157,23 @@ async def test_post_call_failure_hook_non_http_exception_in_callback_swallowed(
     assert out is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logging_value", (None, "caller-controlled", {"baseline_cache_context": "untrusted"}))  # mutable-ok: emulate an untrusted JSON request field
+async def test_terminal_baseline_cleanup_ignores_missing_or_untrusted_logging(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, logging_value: object
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", ())
+    proxy_logging.alert_types = []  # mutable-ok: disable optional alert sinks for this boundary test  # rebind-ok: isolate the fixture-owned alert configuration
+    request_data: Final = {"litellm_call_id": "untrusted-logging", "litellm_logging_obj": logging_value}  # mutable-ok: the production failure owner removes internal fields in place
+    result: Final = await proxy_logging.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # exercise the existing proxy terminal owner with its legacy request dictionary contract
+        request_data=request_data,
+        original_exception=ValueError("original provider failure"),
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/messages"),
+    )
+    assert result is None
+    assert "litellm_logging_obj" not in request_data
+
+
 # ---------------------------------------------------------------------------
 # _handle_logging_proxy_only_error
 # ---------------------------------------------------------------------------
@@ -239,6 +263,80 @@ async def test_handle_logging_proxy_only_path_no_logging_obj_creates_one(
 
 
 @pytest.mark.asyncio
+async def test_handle_logging_proxy_only_path_merges_allowlisted_metadata(proxy_logging, make_user_api_key_auth):
+    logging_obj = MagicMock()
+    logging_obj.call_type = "acompletion"
+    logging_obj.model_call_details = {}
+    logging_obj.litellm_params = {"metadata": {"preexisting": "logged"}}
+    logging_obj.async_failure_handler = AsyncMock()
+    guardrail_info: Final = [
+        {
+            "guardrail_name": "local-block",
+            "guardrail_status": "guardrail_intervened",
+            "guardrail_cost": 0.25,
+        }
+    ]
+
+    await proxy_logging._handle_logging_proxy_only_error(
+        request_data={
+            "litellm_logging_obj": logging_obj,
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {
+                "tags": ["checkout"],
+                "standard_logging_guardrail_information": guardrail_info,
+                "spend_logs_metadata": {"caller": "dropped"},
+            },
+        },
+        user_api_key_dict=make_user_api_key_auth(key_alias="frozen"),
+        route="/chat/completions",
+        original_exception=HTTPException(status_code=403, detail="blocked"),
+    )
+
+    metadata: Final = logging_obj.update_environment_variables.call_args.kwargs["litellm_params"]["metadata"]
+    assert {
+        key: metadata.get(key)
+        for key in ("preexisting", "user_api_key_alias", "tags", "standard_logging_guardrail_information")
+    } == {
+        "preexisting": "logged",
+        "user_api_key_alias": "frozen",
+        "tags": ["checkout"],
+        "standard_logging_guardrail_information": guardrail_info,
+    }
+    assert "spend_logs_metadata" not in metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error_type", "logged_tags"), [(ProxyErrorTypes.auth_error, []), (None, ["checkout"])])
+async def test_proxy_only_failure_log_keeps_caller_tags_only_after_auth(
+    proxy_logging, monkeypatch, error_type: ProxyErrorTypes | None, logged_tags: list[str]
+):
+    recorded: list[dict] = []
+
+    class _RecordingLogger(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            recorded.append(kwargs)
+
+    monkeypatch.setattr(litellm, "callbacks", [_RecordingLogger()])
+    proxy_logging.alert_types = []
+
+    await proxy_logging.post_call_failure_hook(
+        request_data={
+            "model": "internal-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"tags": ["checkout"]},
+        },
+        original_exception=HTTPException(status_code=401, detail="Invalid proxy server token passed"),
+        user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
+        error_type=error_type,
+        route="/chat/completions",
+    )
+
+    assert len(recorded) == 1
+    assert recorded[0]["standard_logging_object"]["request_tags"] == logged_tags
+
+
+@pytest.mark.asyncio
 async def test_handle_logging_proxy_only_path_propagates_async_failure_raises(proxy_logging, make_user_api_key_auth):
     logging_obj = MagicMock()
     logging_obj.call_type = "acompletion"
@@ -318,3 +416,50 @@ async def test_post_call_failure_hook_keeps_the_route_for_multi_operation_routes
         route=route,
     )
     assert request_data["call_type"] == route
+
+
+@pytest.mark.asyncio
+async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    """A ``GuardrailRaisedException`` on an LLM route must reach the logging
+    object's ``async_failure_handler`` so custom loggers see a ``failure``
+    status - without this, guardrail blocks produce only
+    ``post_call_failure_hook`` and no failure logging event."""
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+    recorded: list[object] = []
+
+    class _StatusRecorder(CustomLogger):
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            standard_logging_object = kwargs.get("standard_logging_object")
+            recorded.append(standard_logging_object.get("status") if isinstance(standard_logging_object, dict) else None)
+
+    monkeypatch.setattr(litellm, "_async_failure_callback", [_StatusRecorder()])
+    logging_obj = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="test_guardrail_block_failure_cb",
+        function_id="test_guardrail_block_failure_cb",
+    )
+    request_data = {
+        "litellm_logging_obj": logging_obj,
+        "litellm_call_id": "test_guardrail_block_failure_cb",
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {},
+    }
+    proxy_logging.alert_types = []
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data,
+        original_exception=GuardrailRaisedException(guardrail_name="g", message="blocked"),
+        user_api_key_dict=make_user_api_key_auth(request_route="/chat/completions"),
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert recorded == ["failure"]

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import os
 import traceback
 from collections.abc import Iterator, Mapping
@@ -29,7 +30,10 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
     RouteChecks,
     _join_url_paths,
+    _proxy_general_settings,
+    anthropic_proxy_route,
     azure_proxy_route,
+    azure_speech_proxy_route,
     bedrock_llm_proxy_route,
     bedrock_proxy_route,
     create_pass_through_route,
@@ -41,8 +45,8 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     llm_passthrough_factory_proxy_route,
     milvus_proxy_route,
     mistral_proxy_route,
+    relay_nvidia_nim_request,
     openai_proxy_route,
-    openrouter_proxy_route,
     typesafe_proxy_route,
     vertex_discovery_proxy_route,
     vertex_proxy_route,
@@ -90,28 +94,36 @@ class TestBaseOpenAIPassThroughHandler:
         # Test joining base URL with no path and a path
         base_url = httpx.URL("https://api.example.com")
         path = "/v1/chat/completions"
-        result = _join_url_paths(base_url, path, litellm.LlmProviders.OPENAI.value)
+        result = _join_url_paths(
+            base_url, path, litellm.LlmProviders.OPENAI.value
+        )
         print(f"Base URL with no path: '{base_url}' + '{path}' → '{result}'")
         assert str(result) == "https://api.example.com/v1/chat/completions"
 
         # Test joining base URL with path and another path
         base_url = httpx.URL("https://api.example.com/v1")
         path = "/chat/completions"
-        result = _join_url_paths(base_url, path, litellm.LlmProviders.OPENAI.value)
+        result = _join_url_paths(
+            base_url, path, litellm.LlmProviders.OPENAI.value
+        )
         print(f"Base URL with path: '{base_url}' + '{path}' → '{result}'")
         assert str(result) == "https://api.example.com/v1/chat/completions"
 
         # Test with path not starting with slash
         base_url = httpx.URL("https://api.example.com/v1")
         path = "chat/completions"
-        result = _join_url_paths(base_url, path, litellm.LlmProviders.OPENAI.value)
+        result = _join_url_paths(
+            base_url, path, litellm.LlmProviders.OPENAI.value
+        )
         print(f"Path without leading slash: '{base_url}' + '{path}' → '{result}'")
         assert str(result) == "https://api.example.com/v1/chat/completions"
 
         # Test with base URL having trailing slash
         base_url = httpx.URL("https://api.example.com/v1/")
         path = "/chat/completions"
-        result = _join_url_paths(base_url, path, litellm.LlmProviders.OPENAI.value)
+        result = _join_url_paths(
+            base_url, path, litellm.LlmProviders.OPENAI.value
+        )
         print(f"Base URL with trailing slash: '{base_url}' + '{path}' → '{result}'")
         assert str(result) == "https://api.example.com/v1/chat/completions"
 
@@ -130,13 +142,17 @@ class TestBaseOpenAIPassThroughHandler:
         headers = {"authorization": "Bearer test_key"}
 
         # Test with assistants API request
-        result = BaseOpenAIPassThroughHandler._append_openai_beta_header(headers, assistants_request)
+        result = BaseOpenAIPassThroughHandler._append_openai_beta_header(
+            headers, assistants_request
+        )
         print(f"Assistants API request: Added header: {result}")
         assert result["OpenAI-Beta"] == "assistants=v2"
 
         # Test with non-assistants API request
         headers = {"authorization": "Bearer test_key"}
-        result = BaseOpenAIPassThroughHandler._append_openai_beta_header(headers, non_assistants_request)
+        result = BaseOpenAIPassThroughHandler._append_openai_beta_header(
+            headers, non_assistants_request
+        )
         print(f"Non-assistants API request: Headers: {result}")
         assert "OpenAI-Beta" not in result
 
@@ -146,7 +162,9 @@ class TestBaseOpenAIPassThroughHandler:
         assistant_request.url.path = "/v1/assistants/asst_123456"
 
         headers = {"authorization": "Bearer test_key"}
-        result = BaseOpenAIPassThroughHandler._append_openai_beta_header(headers, assistant_request)
+        result = BaseOpenAIPassThroughHandler._append_openai_beta_header(
+            headers, assistant_request
+        )
         print(f"Assistant API request: Added header: {result}")
         assert result["OpenAI-Beta"] == "assistants=v2"
 
@@ -167,7 +185,9 @@ class TestBaseOpenAIPassThroughHandler:
                 "test-header": "value",
             },
         ):
-            result = BaseOpenAIPassThroughHandler._assemble_headers(api_key, mock_request)
+            result = BaseOpenAIPassThroughHandler._assemble_headers(
+                api_key, mock_request
+            )
             print(f"Assembled headers: {result}")
             assert result["authorization"] == "Bearer test_api_key"
             assert result["api-key"] == "test_api_key"
@@ -207,7 +227,9 @@ class TestBaseOpenAIPassThroughHandler:
 
         # Verify create_pass_through_route was called with correct parameters
         call_args = mock_create_pass_through.call_args[1]
-        print(f"create_pass_through_route called with endpoint: {call_args['endpoint']}")
+        print(
+            f"create_pass_through_route called with endpoint: {call_args['endpoint']}"
+        )
         print(f"create_pass_through_route called with target: {call_args['target']}")
         assert call_args["endpoint"] == "/chat/completions"
         assert call_args["target"] == "https://api.openai.com/v1/chat/completions"
@@ -259,7 +281,9 @@ class TestVertexAIPassThroughHandler:
 
         # Mock request
         mock_request = Mock()
-        mock_request.state = None  # Prevent Mock from returning a truthy _cached_headers
+        mock_request.state = (
+            None  # Prevent Mock from returning a truthy _cached_headers
+        )
         mock_request.method = "POST"
         mock_request.headers = {
             "Authorization": "Bearer test-creds",
@@ -277,7 +301,9 @@ class TestVertexAIPassThroughHandler:
         test_token = vertex_credentials
 
         with (
-            mock.patch("litellm.llms.vertex_ai.vertex_llm_base.VertexBase.load_auth") as mock_load_auth,
+            mock.patch(
+                "litellm.llms.vertex_ai.vertex_llm_base.VertexBase.load_auth"
+            ) as mock_load_auth,
             mock.patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
@@ -360,7 +386,9 @@ class TestVertexAIPassThroughHandler:
 
         # Mock request
         mock_request = Mock()
-        mock_request.state = None  # Prevent Mock from returning a truthy _cached_headers
+        mock_request.state = (
+            None  # Prevent Mock from returning a truthy _cached_headers
+        )
         mock_request.method = "POST"
         mock_request.headers = {
             "Authorization": "Bearer test-creds",
@@ -378,7 +406,9 @@ class TestVertexAIPassThroughHandler:
         test_token = vertex_credentials
 
         with (
-            mock.patch("litellm.llms.vertex_ai.vertex_llm_base.VertexBase.load_auth") as mock_load_auth,
+            mock.patch(
+                "litellm.llms.vertex_ai.vertex_llm_base.VertexBase.load_auth"
+            ) as mock_load_auth,
             mock.patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
@@ -403,7 +433,9 @@ class TestVertexAIPassThroughHandler:
 
             # Mock the vertex handler for global location
             mock_handler = Mock()
-            mock_handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com/"
+            mock_handler.get_default_base_target_url.return_value = (
+                "https://aiplatform.googleapis.com/"
+            )
             mock_get_handler.return_value = mock_handler
 
             # Mock create_pass_through_route to return a function that returns a mock response
@@ -437,7 +469,9 @@ class TestVertexAIPassThroughHandler:
         ],
     )
     @pytest.mark.asyncio
-    async def test_vertex_passthrough_with_default_credentials(self, monkeypatch, initial_endpoint):
+    async def test_vertex_passthrough_with_default_credentials(
+        self, monkeypatch, initial_endpoint
+    ):
         """
         Test that when no passthrough credentials are set, default credentials are used in the request
         """
@@ -476,7 +510,9 @@ class TestVertexAIPassThroughHandler:
         mock_response = Response()
 
         with (
-            mock.patch("litellm.llms.vertex_ai.vertex_llm_base.VertexBase.load_auth") as mock_load_auth,
+            mock.patch(
+                "litellm.llms.vertex_ai.vertex_llm_base.VertexBase.load_auth"
+            ) as mock_load_auth,
             mock.patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
@@ -555,6 +591,7 @@ class TestVertexAIPassThroughHandler:
             "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router",
             pass_through_router,
         )
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master-1234")
 
         endpoint = f"/v1/projects/{test_project}/locations/{test_location}/publishers/google/models/gemini-1.5-flash:generateContent"
 
@@ -618,13 +655,17 @@ class TestVertexAIPassThroughHandler:
         mock_request.method = "POST"
         mock_response = Mock()
 
-        with patch("litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.user_api_key_auth") as mock_auth:
+        with patch(
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.user_api_key_auth"
+        ) as mock_auth:
             mock_auth.return_value = {"api_key": "test-key-123"}
 
             with patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_pass_through:
-                mock_pass_through.return_value = AsyncMock(return_value={"status": "success"})
+                mock_pass_through.return_value = AsyncMock(
+                    return_value={"status": "success"}
+                )
 
                 with pytest.raises(HTTPException) as exc_info:
                     await vertex_proxy_route(
@@ -684,9 +725,7 @@ class TestVertexAIPassThroughHandler:
         mock_logging_obj.model_call_details = {}
 
         # Test URL with multimodal embedding model
-        url_route = (
-            "/v1/projects/test-project/locations/us-central1/publishers/google/models/multimodalembedding@001:predict"
-        )
+        url_route = "/v1/projects/test-project/locations/us-central1/publishers/google/models/multimodalembedding@001:predict"
 
         start_time = datetime.datetime.now()
         end_time = datetime.datetime.now()
@@ -704,13 +743,19 @@ class TestVertexAIPassThroughHandler:
             mock_embedding_response = EmbeddingResponse(
                 object="list",
                 data=[
-                    Embedding(embedding=[0.1, 0.2, 0.3, 0.4, 0.5], index=0, object="embedding"),
-                    Embedding(embedding=[0.6, 0.7, 0.8, 0.9, 1.0], index=1, object="embedding"),
+                    Embedding(
+                        embedding=[0.1, 0.2, 0.3, 0.4, 0.5], index=0, object="embedding"
+                    ),
+                    Embedding(
+                        embedding=[0.6, 0.7, 0.8, 0.9, 1.0], index=1, object="embedding"
+                    ),
                 ],
                 model="multimodalembedding@001",
                 usage=Usage(prompt_tokens=0, total_tokens=0, completion_tokens=0),
             )
-            mock_config_instance.transform_embedding_response.return_value = mock_embedding_response
+            mock_config_instance.transform_embedding_response.return_value = (
+                mock_embedding_response
+            )
 
             # Call the handler
             result = VertexPassthroughLoggingHandler.vertex_passthrough_handler(
@@ -746,12 +791,26 @@ class TestVertexAIPassThroughHandler:
         )
 
         # Test case 1: Response with textEmbedding should be detected as multimodal
-        response_with_text_embedding = {"predictions": [{"textEmbedding": [0.1, 0.2, 0.3]}]}
-        assert VertexPassthroughLoggingHandler._is_multimodal_embedding_response(response_with_text_embedding) is True
+        response_with_text_embedding = {
+            "predictions": [{"textEmbedding": [0.1, 0.2, 0.3]}]
+        }
+        assert (
+            VertexPassthroughLoggingHandler._is_multimodal_embedding_response(
+                response_with_text_embedding
+            )
+            is True
+        )
 
         # Test case 2: Response with imageEmbedding should be detected as multimodal
-        response_with_image_embedding = {"predictions": [{"imageEmbedding": [0.4, 0.5, 0.6]}]}
-        assert VertexPassthroughLoggingHandler._is_multimodal_embedding_response(response_with_image_embedding) is True
+        response_with_image_embedding = {
+            "predictions": [{"imageEmbedding": [0.4, 0.5, 0.6]}]
+        }
+        assert (
+            VertexPassthroughLoggingHandler._is_multimodal_embedding_response(
+                response_with_image_embedding
+            )
+            is True
+        )
 
         # Test case 3: Response with videoEmbeddings should be detected as multimodal
         response_with_video_embeddings = {
@@ -767,19 +826,43 @@ class TestVertexAIPassThroughHandler:
                 }
             ]
         }
-        assert VertexPassthroughLoggingHandler._is_multimodal_embedding_response(response_with_video_embeddings) is True
+        assert (
+            VertexPassthroughLoggingHandler._is_multimodal_embedding_response(
+                response_with_video_embeddings
+            )
+            is True
+        )
 
         # Test case 4: Regular text embedding response should NOT be detected as multimodal
-        regular_embedding_response = {"predictions": [{"embeddings": {"values": [0.1, 0.2, 0.3]}}]}
-        assert VertexPassthroughLoggingHandler._is_multimodal_embedding_response(regular_embedding_response) is False
+        regular_embedding_response = {
+            "predictions": [{"embeddings": {"values": [0.1, 0.2, 0.3]}}]
+        }
+        assert (
+            VertexPassthroughLoggingHandler._is_multimodal_embedding_response(
+                regular_embedding_response
+            )
+            is False
+        )
 
         # Test case 5: Non-embedding response should NOT be detected as multimodal
-        non_embedding_response = {"candidates": [{"content": {"parts": [{"text": "Hello world"}]}}]}
-        assert VertexPassthroughLoggingHandler._is_multimodal_embedding_response(non_embedding_response) is False
+        non_embedding_response = {
+            "candidates": [{"content": {"parts": [{"text": "Hello world"}]}}]
+        }
+        assert (
+            VertexPassthroughLoggingHandler._is_multimodal_embedding_response(
+                non_embedding_response
+            )
+            is False
+        )
 
         # Test case 6: Empty response should NOT be detected as multimodal
         empty_response = {}
-        assert VertexPassthroughLoggingHandler._is_multimodal_embedding_response(empty_response) is False
+        assert (
+            VertexPassthroughLoggingHandler._is_multimodal_embedding_response(
+                empty_response
+            )
+            is False
+        )
 
     def test_vertex_passthrough_handler_predict_cost_tracking(self):
         """
@@ -819,9 +902,7 @@ class TestVertexAIPassThroughHandler:
         mock_logging_obj.model_call_details = {}
 
         # Test URL with /predict endpoint
-        url_route = (
-            "/v1/projects/test-project/locations/us-central1/publishers/google/models/textembedding-gecko@001:predict"
-        )
+        url_route = "/v1/projects/test-project/locations/us-central1/publishers/google/models/textembedding-gecko@001:predict"
 
         start_time = datetime.datetime.now()
         end_time = datetime.datetime.now()
@@ -891,9 +972,7 @@ class TestVertexAIPassThroughHandler:
         mock_logging_obj.litellm_call_id = "test-call-id-embed"
         mock_logging_obj.model_call_details = {}
 
-        url_route = (
-            "/v1/projects/test-project/locations/us-central1/publishers/google/models/gemini-embedding-001:embedContent"
-        )
+        url_route = "/v1/projects/test-project/locations/us-central1/publishers/google/models/gemini-embedding-001:embedContent"
 
         start_time = datetime.datetime.now()
         end_time = datetime.datetime.now()
@@ -912,7 +991,9 @@ class TestVertexAIPassThroughHandler:
             )
 
         assert result is not None
-        assert result["result"] is not None, "result must not be None — logging callbacks need a non-null response"
+        assert (
+            result["result"] is not None
+        ), "result must not be None — logging callbacks need a non-null response"
         assert "kwargs" in result
         assert result["kwargs"].get("response_cost") == 0.0002
         assert result["kwargs"].get("model") == "gemini-embedding-001"
@@ -969,7 +1050,9 @@ class TestVertexAIPassThroughHandler:
             )
 
         assert result is not None
-        assert result["result"] is not None, "result must not be None for batchEmbedContents"
+        assert (
+            result["result"] is not None
+        ), "result must not be None for batchEmbedContents"
         assert result["kwargs"].get("response_cost") == 0.0003
         assert result["kwargs"].get("model") == "gemini-embedding-001"
         assert result["kwargs"].get("custom_llm_provider") == "vertex_ai"
@@ -1026,9 +1109,9 @@ class TestVertexAIPassThroughHandler:
 
         assert result is not None
         assert result["result"] is not None
-        assert result["kwargs"].get("custom_llm_provider") == "gemini", (
-            "Google AI Studio embedContent URLs must set custom_llm_provider=gemini, not vertex_ai"
-        )
+        assert (
+            result["kwargs"].get("custom_llm_provider") == "gemini"
+        ), "Google AI Studio embedContent URLs must set custom_llm_provider=gemini, not vertex_ai"
         assert result["kwargs"].get("model") == "gemini-embedding-2-preview"
         mock_completion_cost.assert_called_once()
 
@@ -1175,13 +1258,13 @@ class TestVertexAIDiscoveryPassThroughHandler:
             pass_through_router,
         )
 
-        endpoint = (
-            f"v1/projects/{vertex_project}/locations/{vertex_location}/dataStores/default/servingConfigs/default:search"
-        )
+        endpoint = f"v1/projects/{vertex_project}/locations/{vertex_location}/dataStores/default/servingConfigs/default:search"
 
         # Mock request
         mock_request = Mock()
-        mock_request.state = None  # Prevent Mock from returning a truthy _cached_headers
+        mock_request.state = (
+            None  # Prevent Mock from returning a truthy _cached_headers
+        )
         mock_request.method = "POST"
         mock_request.headers = {
             "Authorization": "Bearer test-key",
@@ -1199,7 +1282,9 @@ class TestVertexAIDiscoveryPassThroughHandler:
         test_token = "test-auth-token"
 
         with (
-            mock.patch("litellm.llms.vertex_ai.vertex_llm_base.VertexBase.load_auth") as mock_load_auth,
+            mock.patch(
+                "litellm.llms.vertex_ai.vertex_llm_base.VertexBase.load_auth"
+            ) as mock_load_auth,
             mock.patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
@@ -1224,7 +1309,9 @@ class TestVertexAIDiscoveryPassThroughHandler:
 
             # Mock the discovery handler
             mock_handler = Mock()
-            mock_handler.get_default_base_target_url.return_value = "https://discoveryengine.googleapis.com"
+            mock_handler.get_default_base_target_url.return_value = (
+                "https://discoveryengine.googleapis.com"
+            )
             mock_get_handler.return_value = mock_handler
 
             # Mock create_pass_through_route to return a function that returns a mock response
@@ -1245,7 +1332,10 @@ class TestVertexAIDiscoveryPassThroughHandler:
             assert test_project in call_args[1]["target"]
             assert test_location in call_args[1]["target"]
             assert "Authorization" in call_args[1]["custom_headers"]
-            assert call_args[1]["custom_headers"]["Authorization"] == f"Bearer {test_token}"
+            assert (
+                call_args[1]["custom_headers"]["Authorization"]
+                == f"Bearer {test_token}"
+            )
 
     @pytest.mark.asyncio
     async def test_vertex_discovery_proxy_route_api_key_auth(self):
@@ -1260,13 +1350,17 @@ class TestVertexAIDiscoveryPassThroughHandler:
         mock_request.method = "POST"
         mock_response = Mock()
 
-        with patch("litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.user_api_key_auth") as mock_auth:
+        with patch(
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.user_api_key_auth"
+        ) as mock_auth:
             mock_auth.return_value = {"api_key": "test-key-123"}
 
             with patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_pass_through:
-                mock_pass_through.return_value = AsyncMock(return_value={"status": "success"})
+                mock_pass_through.return_value = AsyncMock(
+                    return_value={"status": "success"}
+                )
 
                 with pytest.raises(HTTPException) as exc_info:
                     await vertex_discovery_proxy_route(
@@ -1362,7 +1456,9 @@ async def test_mistral_passthrough_accepts_multipart_without_json_parsing():
 
     assert response == {"ok": True}
     assert captured_kwargs["is_streaming_request"] is False
-    assert captured_kwargs["custom_headers"] == {"Authorization": "Bearer mistral-test-key"}
+    assert captured_kwargs["custom_headers"] == {
+        "Authorization": "Bearer mistral-test-key"
+    }
 
 
 class TestBedrockLLMProxyRoute:
@@ -1374,7 +1470,9 @@ class TestBedrockLLMProxyRoute:
         mock_user_api_key_dict = Mock()
         mock_request_body = {"messages": [{"role": "user", "content": "test"}]}
         mock_processor = Mock()
-        mock_processor.base_passthrough_process_llm_request = AsyncMock(return_value="success")
+        mock_processor.base_passthrough_process_llm_request = AsyncMock(
+            return_value="success"
+        )
 
         with (
             patch(
@@ -1386,10 +1484,9 @@ class TestBedrockLLMProxyRoute:
                 return_value=mock_processor,
             ),
         ):
+
             # Test application-inference-profile endpoint
-            endpoint = (
-                "model/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/r742sbn2zckd/converse"
-            )
+            endpoint = "model/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/r742sbn2zckd/converse"
 
             result = await bedrock_llm_proxy_route(
                 endpoint=endpoint,
@@ -1399,7 +1496,9 @@ class TestBedrockLLMProxyRoute:
             )
 
             mock_processor.base_passthrough_process_llm_request.assert_called_once()
-            call_kwargs = mock_processor.base_passthrough_process_llm_request.call_args.kwargs
+            call_kwargs = (
+                mock_processor.base_passthrough_process_llm_request.call_args.kwargs
+            )
 
             # For application-inference-profile, model should be "arn:aws:bedrock:us-east-1:026090525607:application-inference-profile/r742sbn2zckd"
             assert (
@@ -1416,7 +1515,9 @@ class TestBedrockLLMProxyRoute:
         mock_user_api_key_dict = Mock()
         mock_request_body = {"messages": [{"role": "user", "content": "test"}]}
         mock_processor = Mock()
-        mock_processor.base_passthrough_process_llm_request = AsyncMock(return_value="success")
+        mock_processor.base_passthrough_process_llm_request = AsyncMock(
+            return_value="success"
+        )
 
         with (
             patch(
@@ -1428,6 +1529,7 @@ class TestBedrockLLMProxyRoute:
                 return_value=mock_processor,
             ),
         ):
+
             # Test regular model endpoint
             endpoint = "model/anthropic.claude-3-sonnet-20240229-v1:0/converse"
 
@@ -1438,7 +1540,9 @@ class TestBedrockLLMProxyRoute:
                 user_api_key_dict=mock_user_api_key_dict,
             )
             mock_processor.base_passthrough_process_llm_request.assert_called_once()
-            call_kwargs = mock_processor.base_passthrough_process_llm_request.call_args.kwargs
+            call_kwargs = (
+                mock_processor.base_passthrough_process_llm_request.call_args.kwargs
+            )
 
             # For regular models, model should be just the model ID
             assert call_kwargs["model"] == "anthropic.claude-3-sonnet-20240229-v1:0"
@@ -1461,7 +1565,9 @@ class TestBedrockLLMProxyRoute:
         # Create a mock httpx.Response for the error
         mock_error_response = Mock(spec=httpx.Response)
         mock_error_response.status_code = 400
-        mock_error_response.aread = AsyncMock(return_value=bedrock_error_message.encode("utf-8"))
+        mock_error_response.aread = AsyncMock(
+            return_value=bedrock_error_message.encode("utf-8")
+        )
 
         # Create the HTTPStatusError
         mock_http_error = httpx.HTTPStatusError(
@@ -1478,7 +1584,9 @@ class TestBedrockLLMProxyRoute:
         mock_request.url = MagicMock()
         mock_request.url.path = "/bedrock/model/test-model/converse"
 
-        mock_request_body = {"messages": [{"role": "user", "content": [{"textaaa": "Hello"}]}]}
+        mock_request_body = {
+            "messages": [{"role": "user", "content": [{"textaaa": "Hello"}]}]
+        }
 
         mock_llm_router = Mock()
 
@@ -1519,8 +1627,9 @@ class TestBedrockLLMProxyRoute:
                 )
 
             assert exc_info.value.status_code == 400
-            assert "ContentBlock object at messages.0.content.0 must set one of the following keys" in str(
-                exc_info.value.detail
+            assert (
+                "ContentBlock object at messages.0.content.0 must set one of the following keys"
+                in str(exc_info.value.detail)
             )
 
     @pytest.mark.asyncio
@@ -1598,14 +1707,24 @@ class TestBedrockLLMProxyRoute:
             deployment_litellm_params = deployment.get("litellm_params", {})
 
             # Verify model-specific credentials are in the deployment
-            assert deployment_litellm_params.get("aws_access_key_id") == model_access_key
-            assert deployment_litellm_params.get("aws_secret_access_key") == model_secret_key
+            assert (
+                deployment_litellm_params.get("aws_access_key_id") == model_access_key
+            )
+            assert (
+                deployment_litellm_params.get("aws_secret_access_key")
+                == model_secret_key
+            )
             assert deployment_litellm_params.get("aws_region_name") == model_region
-            assert deployment_litellm_params.get("aws_session_token") == model_session_token
+            assert (
+                deployment_litellm_params.get("aws_session_token")
+                == model_session_token
+            )
 
             # Verify environment variables are NOT in the deployment
             assert deployment_litellm_params.get("aws_access_key_id") != env_access_key
-            assert deployment_litellm_params.get("aws_secret_access_key") != env_secret_key
+            assert (
+                deployment_litellm_params.get("aws_secret_access_key") != env_secret_key
+            )
             assert deployment_litellm_params.get("aws_region_name") != env_region
 
             # Test 3: Verify credentials are passed through the passthrough route
@@ -1616,7 +1735,9 @@ class TestBedrockLLMProxyRoute:
                 captured_kwargs.update(kwargs)
                 mock_response = MagicMock()
                 mock_response.status_code = 200
-                mock_response.aread = AsyncMock(return_value=b'{"content": [{"text": "Hello"}]}')
+                mock_response.aread = AsyncMock(
+                    return_value=b'{"content": [{"text": "Hello"}]}'
+                )
                 return mock_response
 
             mock_request = MagicMock(spec=Request)
@@ -1626,7 +1747,9 @@ class TestBedrockLLMProxyRoute:
             mock_request.url = MagicMock()
             mock_request.url.path = "/bedrock/model/claude-opus-4-1/converse"
 
-            mock_request_body = {"messages": [{"role": "user", "content": [{"text": "Hello"}]}]}
+            mock_request_body = {
+                "messages": [{"role": "user", "content": [{"text": "Hello"}]}]
+            }
 
             mock_user_api_key_dict = Mock()
             mock_user_api_key_dict.api_key = "test-key"
@@ -1647,7 +1770,9 @@ class TestBedrockLLMProxyRoute:
                 # Setup mock response
                 mock_response = MagicMock()
                 mock_response.status_code = 200
-                mock_response.aread = AsyncMock(return_value=b'{"content": [{"text": "Hello"}]}')
+                mock_response.aread = AsyncMock(
+                    return_value=b'{"content": [{"text": "Hello"}]}'
+                )
                 mock_process.return_value = mock_response
 
                 # Call the handler
@@ -1863,6 +1988,144 @@ class TestBedrockAgentRuntimePassthroughToggle:
         create_route.assert_called_once()
 
 
+class TestBedrockAgentRuntimePassthroughVirtualKeyLeak:
+
+    VKEY: Final = "sk-litellm-victim-key"
+    MASTER_KEY: Final = "sk-master-1234"
+    ENDPOINT: Final = "knowledgebases/KB1234567/retrieve"
+    AMBIENT_AWS_ENV: Final = (
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_SESSION_TOKEN",
+        "AWS_SESSION_NAME",
+        "AWS_PROFILE_NAME",
+        "AWS_ROLE_NAME",
+        "AWS_WEB_IDENTITY_TOKEN",
+        "AWS_STS_ENDPOINT",
+        "AWS_EXTERNAL_ID",
+    )
+
+    async def _upstream_headers(self, monkeypatch, headers: list[tuple[bytes, bytes]]) -> dict:
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", self.MASTER_KEY)
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+        for ambient in self.AMBIENT_AWS_ENV:
+            monkeypatch.delenv(ambient, raising=False)
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ak")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "sk")
+        monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+        caller: Final = UserAPIKeyAuth(api_key=self.VKEY)
+
+        async def receive():
+            return {"type": "http.request", "body": b'{"retrievalQuery": {"text": "hi"}}', "more_body": False}
+
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": f"/bedrock/{self.ENDPOINT}",
+                "headers": headers,
+                "query_string": b"",
+            },
+            receive=receive,
+        )
+        captured: dict = {}
+
+        def fake_create_pass_through_route(**kwargs):
+            captured.update(kwargs)
+            return AsyncMock(return_value={"status": "success"})
+
+        module: Final = "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints"
+        with (
+            patch(f"{module}.create_request_copy", Mock()),
+            patch(f"{module}.create_pass_through_route", side_effect=fake_create_pass_through_route),
+        ):
+            await bedrock_proxy_route(
+                endpoint=self.ENDPOINT,
+                request=request,
+                fastapi_response=Response(),
+                user_api_key_dict=caller,
+            )
+        return HttpPassThroughEndpointHelpers.forward_headers_from_request(
+            request_headers=dict(request.headers),
+            headers=dict(captured["custom_headers"] or {}),
+            forward_headers=captured.get("_forward_headers", False),
+        )
+
+    @staticmethod
+    def _blob(upstream: dict) -> str:
+        return " ".join(f"{name}:{value}" for name, value in upstream.items())
+
+    @staticmethod
+    def _names_matching(upstream: dict, lowercase_name: str) -> list[str]:
+        return [name for name in upstream if name.lower() == lowercase_name]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "header_name", ["x-api-key", "x-litellm-api-key", "api-key", "x-goog-api-key", "ocp-apim-subscription-key"]
+    )
+    async def test_virtual_key_in_a_credential_header_never_reaches_aws(self, monkeypatch, header_name: str):
+        upstream: Final = await self._upstream_headers(
+            monkeypatch,
+            [
+                (header_name.encode(), self.VKEY.encode()),
+                (b"content-type", b"application/json"),
+                (b"x-request-id", b"trace-1"),
+            ],
+        )
+
+        assert self.VKEY not in self._blob(upstream)
+        assert self._names_matching(upstream, header_name) == []
+        assert upstream["x-request-id"] == "trace-1", "a benign caller header still reaches AWS"
+        assert upstream["Authorization"].startswith("AWS4-HMAC-SHA256")
+        assert self._names_matching(upstream, "content-type") == ["Content-Type"], "the signed header is the only one"
+
+    @pytest.mark.asyncio
+    async def test_credential_headers_are_dropped_by_name_even_when_they_carry_someone_elses_key(self, monkeypatch):
+        other_key: Final = "sk-other-tenant-key"
+        upstream: Final = await self._upstream_headers(
+            monkeypatch,
+            [
+                (b"x-api-key", other_key.encode()),
+                (b"x-litellm-api-key", other_key.encode()),
+                (b"x-request-id", b"trace-3"),
+            ],
+        )
+
+        assert other_key not in self._blob(upstream)
+        assert self._names_matching(upstream, "x-api-key") == []
+        assert self._names_matching(upstream, "x-litellm-api-key") == []
+        assert upstream["x-request-id"] == "trace-3"
+
+    @pytest.mark.asyncio
+    async def test_virtual_key_in_authorization_bearer_is_replaced_by_the_sigv4_signature(self, monkeypatch):
+        upstream: Final = await self._upstream_headers(
+            monkeypatch,
+            [(b"authorization", f"Bearer {self.VKEY}".encode()), (b"content-type", b"application/json")],
+        )
+
+        assert self.VKEY not in self._blob(upstream)
+        assert self._names_matching(upstream, "authorization") == ["Authorization"]
+        assert upstream["Authorization"].startswith("AWS4-HMAC-SHA256")
+
+    @pytest.mark.asyncio
+    async def test_authenticated_secrets_in_any_other_header_never_reach_aws(self, monkeypatch):
+        upstream: Final = await self._upstream_headers(
+            monkeypatch,
+            [
+                (b"x-api-key", self.VKEY.encode()),
+                (b"x-forwarded-key", self.VKEY.encode()),
+                (b"x-operator-token", self.MASTER_KEY.encode()),
+                (b"x-request-id", b"trace-2"),
+            ],
+        )
+
+        assert self.VKEY not in self._blob(upstream) and self.MASTER_KEY not in self._blob(upstream)
+        assert self._names_matching(upstream, "x-forwarded-key") == []
+        assert self._names_matching(upstream, "x-operator-token") == []
+        assert upstream["x-request-id"] == "trace-2"
+
+
 class TestLLMPassthroughFactoryProxyRoute:
     @pytest.mark.asyncio
     async def test_llm_passthrough_factory_proxy_route_success(self):
@@ -1875,7 +2138,9 @@ class TestLLMPassthroughFactoryProxyRoute:
         mock_user_api_key_dict = MagicMock()
 
         with (
-            patch("litellm.utils.ProviderConfigManager.get_provider_model_info") as mock_get_provider,
+            patch(
+                "litellm.utils.ProviderConfigManager.get_provider_model_info"
+            ) as mock_get_provider,
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router.get_credentials"
             ) as mock_get_creds,
@@ -1885,7 +2150,9 @@ class TestLLMPassthroughFactoryProxyRoute:
         ):
             mock_provider_config = MagicMock()
             mock_provider_config.get_api_base.return_value = "https://example.com/v1"
-            mock_provider_config.validate_environment.return_value = {"x-api-key": "dummy"}
+            mock_provider_config.validate_environment.return_value = {
+                "x-api-key": "dummy"
+            }
             mock_get_provider.return_value = mock_provider_config
             mock_get_creds.return_value = "dummy"
 
@@ -1901,8 +2168,12 @@ class TestLLMPassthroughFactoryProxyRoute:
             )
 
             assert result == "success"
-            mock_get_provider.assert_called_once_with(provider=litellm.LlmProviders(LlmProviders.VLLM), model=None)
-            mock_get_creds.assert_called_once_with(custom_llm_provider=LlmProviders.VLLM, region_name=None)
+            mock_get_provider.assert_called_once_with(
+                provider=litellm.LlmProviders(LlmProviders.VLLM), model=None
+            )
+            mock_get_creds.assert_called_once_with(
+                custom_llm_provider=LlmProviders.VLLM, region_name=None
+            )
             mock_create_route.assert_called_once_with(
                 endpoint="/chat/completions",
                 target="https://example.com/v1/chat/completions",
@@ -1922,10 +2193,10 @@ class TestVLLMProxyRoute:
         "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.is_passthrough_request_using_router_model",
         return_value=True,
     )
-    @patch(
-        "litellm.proxy.proxy_server.llm_router"
-    )  # test-quality-ok: patching litellm internal for unit test isolation
-    async def test_vllm_proxy_route_with_router_model(self, mock_llm_router, mock_is_router, mock_get_body):
+    @patch("litellm.proxy.proxy_server.llm_router")  # test-quality-ok: patching litellm internal for unit test isolation
+    async def test_vllm_proxy_route_with_router_model(
+        self, mock_llm_router, mock_is_router, mock_get_body
+    ):
         mock_request = MagicMock(spec=Request)
         mock_request.method = "POST"
         mock_request.headers = {"content-type": "application/json"}
@@ -1958,7 +2229,9 @@ class TestVLLMProxyRoute:
     @patch(  # test-quality-ok: patching litellm internal for unit test isolation
         "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.llm_passthrough_factory_proxy_route"
     )
-    async def test_vllm_proxy_route_fallback_to_factory(self, mock_factory_route, mock_is_router, mock_get_body):
+    async def test_vllm_proxy_route_fallback_to_factory(
+        self, mock_factory_route, mock_is_router, mock_get_body
+    ):
         mock_request = MagicMock(spec=Request)
         mock_fastapi_response = MagicMock(spec=Response)
         mock_user_api_key_dict = MagicMock()
@@ -1985,10 +2258,10 @@ class TestGigachatProxyRoute:
         "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.is_passthrough_request_using_router_model",
         return_value=True,
     )
-    @patch(
-        "litellm.proxy.proxy_server.llm_router"
-    )  # test-quality-ok: patching litellm internal for unit test isolation
-    async def test_gigachat_proxy_route_with_router_model(self, mock_llm_router, mock_is_router, mock_get_body):
+    @patch("litellm.proxy.proxy_server.llm_router")  # test-quality-ok: patching litellm internal for unit test isolation
+    async def test_gigachat_proxy_route_with_router_model(
+        self, mock_llm_router, mock_is_router, mock_get_body
+    ):
         mock_request = MagicMock(spec=Request)
         mock_request.method = "POST"
         mock_request.headers = {"content-type": "application/json"}
@@ -2241,25 +2514,21 @@ class TestGigachatProxyRoute:
 
             return _inner()
 
-        with (
-            patch.object(
-                processor,
-                "common_processing_pre_call_logic",
-                new=AsyncMock(
-                    return_value=(
-                        processor.data,
-                        processor.data["litellm_logging_obj"],
-                    )
-                ),
+        with patch.object(
+            processor,
+            "common_processing_pre_call_logic",
+            new=AsyncMock(
+                return_value=(
+                    processor.data,
+                    processor.data["litellm_logging_obj"],
+                )
             ),
-            patch(  # test-quality-ok: patching litellm internal for unit test isolation
-                "litellm.proxy.common_request_processing.route_request",
-                new=_fake_route_request,
-            ),
-            patch(  # test-quality-ok: patching litellm internal for unit test isolation
-                "litellm.proxy.common_request_processing.ProxyBaseLLMRequestProcessing.get_custom_headers",
-                return_value={"x-litellm-call-id": "call-123"},
-            ),
+        ), patch(  # test-quality-ok: patching litellm internal for unit test isolation
+            "litellm.proxy.common_request_processing.route_request",
+            new=_fake_route_request,
+        ), patch(  # test-quality-ok: patching litellm internal for unit test isolation
+            "litellm.proxy.common_request_processing.ProxyBaseLLMRequestProcessing.get_custom_headers",
+            return_value={"x-litellm-call-id": "call-123"},
         ):
             result = await processor.base_passthrough_process_llm_request(
                 request=mock_request,
@@ -2302,7 +2571,9 @@ class TestForwardHeaders:
 
         # Create a mock request with custom headers
         mock_request = MagicMock(spec=Request)
-        mock_request.state = None  # Prevent MagicMock from returning a truthy _cached_headers
+        mock_request.state = (
+            None  # Prevent MagicMock from returning a truthy _cached_headers
+        )
         mock_request.method = "POST"
         mock_request.url = MagicMock()
         mock_request.url.path = "/test/endpoint"
@@ -2337,7 +2608,9 @@ class TestForwardHeaders:
         mock_httpx_response = MagicMock()
         mock_httpx_response.status_code = 200
         mock_httpx_response.headers = {"content-type": "application/json"}
-        mock_httpx_response.aiter_bytes = AsyncMock(return_value=[b'{"result": "success"}'])
+        mock_httpx_response.aiter_bytes = AsyncMock(
+            return_value=[b'{"result": "success"}']
+        )
         mock_httpx_response.aread = AsyncMock(return_value=b'{"result": "success"}')
 
         with (
@@ -2362,7 +2635,9 @@ class TestForwardHeaders:
             mock_logging_obj.pre_call_hook = AsyncMock(return_value=mock_request_body)
             mock_logging_obj.post_call_success_hook = AsyncMock()
             mock_logging_obj.post_call_failure_hook = AsyncMock()
-            mock_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+            mock_logging_obj.post_call_response_headers_hook = AsyncMock(
+                return_value={}
+            )
 
             # Call pass_through_request with forward_headers=True
             result = await pass_through_request(
@@ -2435,7 +2710,9 @@ class TestForwardHeaders:
         mock_httpx_response = MagicMock()
         mock_httpx_response.status_code = 200
         mock_httpx_response.headers = {"content-type": "application/json"}
-        mock_httpx_response.aiter_bytes = AsyncMock(return_value=[b'{"result": "success"}'])
+        mock_httpx_response.aiter_bytes = AsyncMock(
+            return_value=[b'{"result": "success"}']
+        )
         mock_httpx_response.aread = AsyncMock(return_value=b'{"result": "success"}')
 
         with (
@@ -2460,7 +2737,9 @@ class TestForwardHeaders:
             mock_logging_obj.pre_call_hook = AsyncMock(return_value=mock_request_body)
             mock_logging_obj.post_call_success_hook = AsyncMock()
             mock_logging_obj.post_call_failure_hook = AsyncMock()
-            mock_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+            mock_logging_obj.post_call_response_headers_hook = AsyncMock(
+                return_value={}
+            )
 
             # Call pass_through_request with forward_headers=False (default)
             result = await pass_through_request(
@@ -2518,11 +2797,15 @@ class TestForwardHeaders:
         mock_httpx_response = MagicMock()
         mock_httpx_response.status_code = 200
         mock_httpx_response.headers = {"content-type": "application/json"}
-        mock_httpx_response.aiter_bytes = AsyncMock(return_value=[b'{"result": "success"}'])
+        mock_httpx_response.aiter_bytes = AsyncMock(
+            return_value=[b'{"result": "success"}']
+        )
         mock_httpx_response.aread = AsyncMock(return_value=b'{"result": "success"}')
 
         with (
-            patch("litellm.utils.ProviderConfigManager.get_provider_model_info") as mock_get_provider,
+            patch(
+                "litellm.utils.ProviderConfigManager.get_provider_model_info"
+            ) as mock_get_provider,
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router.get_credentials"
             ) as mock_get_creds,
@@ -2538,7 +2821,9 @@ class TestForwardHeaders:
             # Setup provider config
             mock_provider_config = MagicMock()
             mock_provider_config.get_api_base.return_value = "https://api.openai.com/v1"
-            mock_provider_config.validate_environment.return_value = {"authorization": "Bearer sk-test"}
+            mock_provider_config.validate_environment.return_value = {
+                "authorization": "Bearer sk-test"
+            }
             mock_get_provider.return_value = mock_provider_config
             mock_get_creds.return_value = "sk-test"
 
@@ -2550,7 +2835,9 @@ class TestForwardHeaders:
             mock_get_client.return_value = mock_client_obj
 
             # Setup mock logging object
-            mock_logging_obj.pre_call_hook = AsyncMock(return_value={"messages": [{"role": "user", "content": "test"}]})
+            mock_logging_obj.pre_call_hook = AsyncMock(
+                return_value={"messages": [{"role": "user", "content": "test"}]}
+            )
             mock_logging_obj.post_call_success_hook = AsyncMock()
 
             # This is the key part - when create_pass_through_route is called with _forward_headers=True
@@ -2641,16 +2928,24 @@ class TestMilvusProxyRoute:
         ):
             # Setup mocks
             mock_provider_config = MagicMock()
-            mock_provider_config.get_auth_credentials.return_value = {"headers": {"Authorization": "Bearer test-token"}}
+            mock_provider_config.get_auth_credentials.return_value = {
+                "headers": {"Authorization": "Bearer test-token"}
+            }
             mock_provider_config.get_complete_url.return_value = api_base
             mock_get_config.return_value = mock_provider_config
 
             mock_index_registry.is_vector_store_index.return_value = True
-            mock_index_registry.get_vector_store_index_by_name.return_value = mock_index_object
+            mock_index_registry.get_vector_store_index_by_name.return_value = (
+                mock_index_object
+            )
 
-            mock_vector_registry.get_litellm_managed_vector_store_from_registry_by_name.return_value = mock_vector_store
+            mock_vector_registry.get_litellm_managed_vector_store_from_registry_by_name.return_value = (
+                mock_vector_store
+            )
 
-            mock_endpoint_func = AsyncMock(return_value={"results": [{"id": 1, "distance": 0.5}]})
+            mock_endpoint_func = AsyncMock(
+                return_value={"results": [{"id": 1, "distance": 0.5}]}
+            )
             mock_create_route.return_value = mock_endpoint_func
 
             # Call the route
@@ -2663,7 +2958,9 @@ class TestMilvusProxyRoute:
 
             # Verify calls
             mock_get_body.assert_called_once()
-            mock_index_registry.is_vector_store_index.assert_called_once_with(vector_store_index_name=collection_name)
+            mock_index_registry.is_vector_store_index.assert_called_once_with(
+                vector_store_index_name=collection_name
+            )
             mock_is_allowed.assert_called_once()
             mock_safe_set.assert_called_once()
 
@@ -2675,7 +2972,9 @@ class TestMilvusProxyRoute:
             mock_create_route.assert_called_once()
             create_route_args = mock_create_route.call_args[1]
             assert "vectors/search" in create_route_args["target"]
-            assert create_route_args["custom_headers"] == {"Authorization": "Bearer test-token"}
+            assert create_route_args["custom_headers"] == {
+                "Authorization": "Bearer test-token"
+            }
 
             # Verify endpoint function was called
             mock_endpoint_func.assert_awaited_once()
@@ -2687,6 +2986,7 @@ class TestMilvusProxyRoute:
         Test that missing collection name raises HTTPException
         """
         from fastapi import HTTPException
+
 
         mock_request = MagicMock(spec=Request)
         mock_response = MagicMock(spec=Response)
@@ -2721,6 +3021,7 @@ class TestMilvusProxyRoute:
         """
         from fastapi import HTTPException
 
+
         mock_request = MagicMock(spec=Request)
         mock_response = MagicMock(spec=Response)
         mock_user_api_key_dict = MagicMock()
@@ -2738,7 +3039,9 @@ class TestMilvusProxyRoute:
                 )
 
             assert exc_info.value.status_code == 500
-            assert "Unable to find Milvus vector store config" in str(exc_info.value.detail)
+            assert "Unable to find Milvus vector store config" in str(
+                exc_info.value.detail
+            )
 
     @pytest.mark.asyncio
     async def test_milvus_proxy_route_no_index_registry(self):
@@ -2746,6 +3049,7 @@ class TestMilvusProxyRoute:
         Test that missing index registry raises HTTPException
         """
         from fastapi import HTTPException
+
 
         collection_name = "test-collection"
 
@@ -2774,7 +3078,9 @@ class TestMilvusProxyRoute:
                 )
 
             assert exc_info.value.status_code == 500
-            assert "Unable to find Milvus vector store index registry" in str(exc_info.value.detail)
+            assert "Unable to find Milvus vector store index registry" in str(
+                exc_info.value.detail
+            )
 
     @pytest.mark.asyncio
     async def test_milvus_proxy_route_not_managed_index(self):
@@ -2782,6 +3088,7 @@ class TestMilvusProxyRoute:
         Test that non-managed vector store index raises HTTPException
         """
         from fastapi import HTTPException
+
 
         collection_name = "unmanaged-collection"
 
@@ -2812,8 +3119,9 @@ class TestMilvusProxyRoute:
                 )
 
             assert exc_info.value.status_code == 400
-            assert f"Collection {collection_name} is not a litellm managed vector store index" in str(
-                exc_info.value.detail
+            assert (
+                f"Collection {collection_name} is not a litellm managed vector store index"
+                in str(exc_info.value.detail)
             )
 
     @pytest.mark.asyncio
@@ -2845,16 +3153,22 @@ class TestMilvusProxyRoute:
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.is_allowed_to_call_vector_store_endpoint"
             ),
-            patch("litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._safe_set_request_parsed_body"),
+            patch(
+                "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._safe_set_request_parsed_body"
+            ),
             patch.object(litellm, "vector_store_index_registry") as mock_index_registry,
             patch.object(litellm, "vector_store_registry") as mock_vector_registry,
         ):
             mock_get_config.return_value = MagicMock()
             mock_index_registry.is_vector_store_index.return_value = True
-            mock_index_registry.get_vector_store_index_by_name.return_value = mock_index_object
-            mock_vector_registry.get_litellm_managed_vector_store_from_registry_by_name.return_value = None
+            mock_index_registry.get_vector_store_index_by_name.return_value = (
+                mock_index_object
+            )
+            mock_vector_registry.get_litellm_managed_vector_store_from_registry_by_name.return_value = (
+                None
+            )
 
-            with pytest.raises(Exception, match="Vector store not found for missing-store") as exc_info:
+            with pytest.raises(Exception, match='Vector store not found for missing-store') as exc_info:
                 await milvus_proxy_route(
                     endpoint="vectors/search",
                     request=mock_request,
@@ -2862,7 +3176,9 @@ class TestMilvusProxyRoute:
                     user_api_key_dict=mock_user_api_key_dict,
                 )
 
-            assert f"Vector store not found for {vector_store_name}" in str(exc_info.value)
+            assert f"Vector store not found for {vector_store_name}" in str(
+                exc_info.value
+            )
 
     @pytest.mark.asyncio
     async def test_milvus_proxy_route_no_api_base(self):
@@ -2895,7 +3211,9 @@ class TestMilvusProxyRoute:
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.is_allowed_to_call_vector_store_endpoint"
             ),
-            patch("litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._safe_set_request_parsed_body"),
+            patch(
+                "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._safe_set_request_parsed_body"
+            ),
             patch.object(litellm, "vector_store_index_registry") as mock_index_registry,
             patch.object(litellm, "vector_store_registry") as mock_vector_registry,
         ):
@@ -2905,10 +3223,14 @@ class TestMilvusProxyRoute:
             mock_get_config.return_value = mock_provider_config
 
             mock_index_registry.is_vector_store_index.return_value = True
-            mock_index_registry.get_vector_store_index_by_name.return_value = mock_index_object
-            mock_vector_registry.get_litellm_managed_vector_store_from_registry_by_name.return_value = mock_vector_store
+            mock_index_registry.get_vector_store_index_by_name.return_value = (
+                mock_index_object
+            )
+            mock_vector_registry.get_litellm_managed_vector_store_from_registry_by_name.return_value = (
+                mock_vector_store
+            )
 
-            with pytest.raises(Exception, match="api_base not found in vector store configuration for") as exc_info:
+            with pytest.raises(Exception, match='api_base not found in vector store configuration for') as exc_info:
                 await milvus_proxy_route(
                     endpoint="vectors/search",
                     request=mock_request,
@@ -2916,7 +3238,10 @@ class TestMilvusProxyRoute:
                     user_api_key_dict=mock_user_api_key_dict,
                 )
 
-            assert f"api_base not found in vector store configuration for {vector_store_name}" in str(exc_info.value)
+            assert (
+                f"api_base not found in vector store configuration for {vector_store_name}"
+                in str(exc_info.value)
+            )
 
     @pytest.mark.asyncio
     async def test_milvus_proxy_route_endpoint_without_leading_slash(self):
@@ -2950,7 +3275,9 @@ class TestMilvusProxyRoute:
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.is_allowed_to_call_vector_store_endpoint"
             ),
-            patch("litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._safe_set_request_parsed_body"),
+            patch(
+                "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._safe_set_request_parsed_body"
+            ),
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
@@ -2963,8 +3290,12 @@ class TestMilvusProxyRoute:
             mock_get_config.return_value = mock_provider_config
 
             mock_index_registry.is_vector_store_index.return_value = True
-            mock_index_registry.get_vector_store_index_by_name.return_value = mock_index_object
-            mock_vector_registry.get_litellm_managed_vector_store_from_registry_by_name.return_value = mock_vector_store
+            mock_index_registry.get_vector_store_index_by_name.return_value = (
+                mock_index_object
+            )
+            mock_vector_registry.get_litellm_managed_vector_store_from_registry_by_name.return_value = (
+                mock_vector_store
+            )
 
             mock_endpoint_func = AsyncMock(return_value={"status": "success"})
             mock_create_route.return_value = mock_endpoint_func
@@ -3012,7 +3343,9 @@ class TestOpenAIPassthroughRoute:
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
         ):
-            mock_endpoint_func = AsyncMock(return_value={"id": "resp_123", "status": "completed"})
+            mock_endpoint_func = AsyncMock(
+                return_value={"id": "resp_123", "status": "completed"}
+            )
             mock_create_route.return_value = mock_endpoint_func
 
             # Call the route with /v1/responses endpoint
@@ -3060,7 +3393,9 @@ class TestOpenAIPassthroughRoute:
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
         ):
-            mock_endpoint_func = AsyncMock(return_value={"id": "chatcmpl-123", "choices": []})
+            mock_endpoint_func = AsyncMock(
+                return_value={"id": "chatcmpl-123", "choices": []}
+            )
             mock_create_route.return_value = mock_endpoint_func
 
             result = await openai_proxy_route(
@@ -3126,7 +3461,9 @@ class TestOpenAIPassthroughRoute:
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
         ):
-            mock_endpoint_func = AsyncMock(return_value={"id": "asst_123", "object": "assistant"})
+            mock_endpoint_func = AsyncMock(
+                return_value={"id": "asst_123", "object": "assistant"}
+            )
             mock_create_route.return_value = mock_endpoint_func
 
             result = await openai_proxy_route(
@@ -3269,7 +3606,9 @@ class TestCursorProxyRoute:
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
             ) as mock_create_route,
         ):
-            mock_endpoint_func = AsyncMock(return_value={"agents": [], "nextCursor": None})
+            mock_endpoint_func = AsyncMock(
+                return_value={"agents": [], "nextCursor": None}
+            )
             mock_create_route.return_value = mock_endpoint_func
 
             result = await cursor_proxy_route(
@@ -3283,8 +3622,12 @@ class TestCursorProxyRoute:
             call_args = mock_create_route.call_args[1]
             assert call_args["target"] == "https://api.cursor.com/v0/agents"
 
-            expected_auth = base64.b64encode(f"{test_api_key}:".encode("utf-8")).decode("ascii")
-            assert call_args["custom_headers"]["Authorization"] == f"Basic {expected_auth}"
+            expected_auth = base64.b64encode(f"{test_api_key}:".encode("utf-8")).decode(
+                "ascii"
+            )
+            assert (
+                call_args["custom_headers"]["Authorization"] == f"Basic {expected_auth}"
+            )
 
             assert result == {"agents": [], "nextCursor": None}
 
@@ -3308,7 +3651,7 @@ class TestCursorProxyRoute:
                 [],
             ),
         ):
-            with pytest.raises(Exception, match="Cursor API key not found\\. Add Cursor credentials via") as exc_info:
+            with pytest.raises(Exception, match='Cursor API key not found\\. Add Cursor credentials via') as exc_info:
                 await cursor_proxy_route(
                     endpoint="v0/agents",
                     request=mock_request,
@@ -3367,7 +3710,9 @@ class TestCursorProxyRoute:
             import base64
 
             expected_auth = base64.b64encode(b"crsr_ui_test_key:").decode("ascii")
-            assert call_args["custom_headers"]["Authorization"] == f"Basic {expected_auth}"
+            assert (
+                call_args["custom_headers"]["Authorization"] == f"Basic {expected_auth}"
+            )
 
     @pytest.mark.asyncio
     async def test_cursor_proxy_route_custom_api_base(self):
@@ -3380,7 +3725,9 @@ class TestCursorProxyRoute:
         mock_user_api_key_dict = MagicMock()
 
         with (
-            patch.dict(os.environ, {"CURSOR_API_BASE": "https://custom-cursor.example.com"}),
+            patch.dict(
+                os.environ, {"CURSOR_API_BASE": "https://custom-cursor.example.com"}
+            ),
             patch(
                 "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router.get_credentials",
                 return_value="test-key",
@@ -3460,10 +3807,12 @@ class TestVertexRawPredictStreamingClassification:
     """
 
     RAW_PREDICT_ENDPOINT = (
-        "v1/projects/test-project/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-6:streamRawPredict"
+        "v1/projects/test-project/locations/us-east5/publishers/anthropic/models/"
+        "claude-sonnet-4-6:streamRawPredict"
     )
     GENERATE_CONTENT_ENDPOINT = (
-        "v1/projects/test-project/locations/us-east5/publishers/google/models/gemini-2.5-flash:streamGenerateContent"
+        "v1/projects/test-project/locations/us-east5/publishers/google/models/"
+        "gemini-2.5-flash:streamGenerateContent"
     )
 
     async def _capture_passthrough_kwargs(self, endpoint: str, body: object) -> dict:
@@ -3648,7 +3997,10 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
     """
 
     VKEY = "sk-litellm-victim-key"
-    ENDPOINT = "v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+    ENDPOINT = (
+        "v1/projects/my-proj/locations/us-central1/publishers/google/models/"
+        "gemini-2.5-flash:generateContent"
+    )
 
     async def _run(
         self,
@@ -3776,9 +4128,7 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
                 (b"content-type", b"application/json"),
             ],
         )
-        assert forwarded is None, (
-            f"a virtual key echoed as '{scheme} <key>' in Authorization must be stripped, not forwarded"
-        )
+        assert forwarded is None, f"a virtual key echoed as '{scheme} <key>' in Authorization must be stripped, not forwarded"
         assert raised is not None and raised.status_code == 401
 
     @pytest.mark.asyncio
@@ -3824,7 +4174,8 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
     @pytest.mark.parametrize(
         "credential_header",
         sorted(
-            SpecialHeaders.litellm_credential_header_names() - {"authorization", "x-goog-api-key", "x-litellm-api-key"}
+            SpecialHeaders.litellm_credential_header_names()
+            - {"authorization", "x-goog-api-key", "x-litellm-api-key"}
         ),
     )
     async def test_every_non_google_credential_header_is_dropped_by_name(self, monkeypatch, credential_header):
@@ -3899,9 +4250,7 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
         assert raised is not None and raised.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_authenticated_authorization_is_stripped_over_a_lower_precedence_pass_through_header(
-        self, monkeypatch
-    ):
+    async def test_authenticated_authorization_is_stripped_over_a_lower_precedence_pass_through_header(self, monkeypatch):
         with mock.patch.dict(  # test-quality-ok: general_settings is the real proxy config surface for pass_through_endpoints; no injection seam exists on this route
             "litellm.proxy.proxy_server.general_settings",
             {"pass_through_endpoints": [{"headers": {"litellm_user_api_key": "x-company-key"}}]},
@@ -3918,9 +4267,7 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
         assert raised is None
         assert forwarded is not None
         assert forwarded.get("x-goog-api-key") == "AIza-real-google-api-key"
-        assert "authorization" not in forwarded, (
-            "Authorization authenticated (higher precedence) so its key must be stripped"
-        )
+        assert "authorization" not in forwarded, "Authorization authenticated (higher precedence) so its key must be stripped"
         assert "x-company-key" not in forwarded
         assert self.VKEY not in " ".join(f"{name}:{value}" for name, value in forwarded.items())
 
@@ -3951,9 +4298,7 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
                 (b"content-type", b"application/json"),
             ],
         )
-        assert forwarded is None, (
-            "a virtual key in the mapped-route litellm_user_api_key header must be dropped, not forwarded"
-        )
+        assert forwarded is None, "a virtual key in the mapped-route litellm_user_api_key header must be dropped, not forwarded"
         assert raised is not None and raised.status_code == 401
 
     GOOGLE_OAUTH_TOKEN = "ya29.byo-google-oauth-token"
@@ -4005,9 +4350,7 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
     @pytest.mark.parametrize(
         ("credential", "authenticated"),
         [
-            pytest.param(
-                "modified_key", UserAPIKeyAuth(api_key="modified_key"), id="custom-auth-echoing-opaque-credential"
-            ),
+            pytest.param("modified_key", UserAPIKeyAuth(api_key="modified_key"), id="custom-auth-echoing-opaque-credential"),
             pytest.param(
                 LITELLM_JWT,
                 UserAPIKeyAuth(api_key=LITELLM_JWT, user_id="jwt-subject"),
@@ -4065,9 +4408,7 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
         raised, forwarded = await self._run(
             monkeypatch,
             [(b"authorization", b"Bearer sk-master-1234"), (b"content-type", b"application/json")],
-            authenticated=UserAPIKeyAuth(
-                api_key=LITELLM_PROXY_MASTER_KEY_ALIAS, user_role=LitellmUserRoles.PROXY_ADMIN
-            ),
+            authenticated=UserAPIKeyAuth(api_key=LITELLM_PROXY_MASTER_KEY_ALIAS, user_role=LitellmUserRoles.PROXY_ADMIN),
         )
         assert forwarded is None, "the master key must never reach the upstream forwarder"
         assert raised is not None and raised.status_code == 401
@@ -4081,15 +4422,336 @@ class TestVertexCredentiallessPassthroughVirtualKeyLeak:
                 (b"x-goog-api-key", b"AIza-real-google-api-key"),
                 (b"content-type", b"application/json"),
             ],
-            authenticated=UserAPIKeyAuth(
-                api_key=LITELLM_PROXY_MASTER_KEY_ALIAS, user_role=LitellmUserRoles.PROXY_ADMIN
-            ),
+            authenticated=UserAPIKeyAuth(api_key=LITELLM_PROXY_MASTER_KEY_ALIAS, user_role=LitellmUserRoles.PROXY_ADMIN),
         )
         assert raised is None
         assert forwarded is not None
         assert forwarded.get("x-goog-api-key") == "AIza-real-google-api-key"
         assert "authorization" not in forwarded
         assert "sk-master-1234" not in " ".join(f"{name}:{value}" for name, value in forwarded.items())
+
+
+class TestAnthropicPassthroughVirtualKeyLeak:
+    VKEY = "sk-litellm-victim-key"
+    PROXY_KEY = "sk-ant-api03-proxy-configured-key"
+    ENDPOINT = "v1/messages"
+
+    async def _run(
+        self,
+        monkeypatch,
+        headers: list[tuple[bytes, bytes]],
+        authenticated: UserAPIKeyAuth | None = None,
+        master_key: str | None = "sk-master-1234",
+        proxy_api_key: str | None = None,
+    ) -> tuple[HTTPException | None, dict | None]:
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
+        from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import (
+            PassthroughEndpointRouter,
+        )
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", master_key)
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        if proxy_api_key is None:
+            monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        else:
+            monkeypatch.setenv("ANTHROPIC_API_KEY", proxy_api_key)
+        caller: Final = authenticated if authenticated is not None else UserAPIKeyAuth(api_key=self.VKEY)
+
+        async def receive():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": f"/anthropic/{self.ENDPOINT}",
+                "headers": headers,
+                "query_string": b"",
+            },
+            receive=receive,
+        )
+
+        captured: dict = {}
+
+        def fake_create_pass_through_route(**kwargs):
+            captured.update(kwargs)
+            return AsyncMock(return_value={"status": "success"})
+
+        module = "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints"
+        monkeypatch.setattr(f"{module}.passthrough_endpoint_router", PassthroughEndpointRouter(lambda: None))
+        raised: HTTPException | None = None
+        with (
+            mock.patch(f"{module}.create_pass_through_route", side_effect=fake_create_pass_through_route),
+            mock.patch(f"{module}.user_api_key_auth", new=AsyncMock(return_value=caller)),
+        ):
+            try:
+                await anthropic_proxy_route(
+                    endpoint=self.ENDPOINT,
+                    request=request,
+                    fastapi_response=Response(),
+                    user_api_key_dict=caller,
+                )
+            except HTTPException as exc:
+                raised = exc
+
+        if not captured:
+            return raised, None
+        upstream: Final = HttpPassThroughEndpointHelpers.forward_headers_from_request(
+            request_headers=dict(request.headers),
+            headers=dict(captured["custom_headers"] or {}),
+            forward_headers=captured.get("_forward_headers", False),
+        )
+        return raised, upstream
+
+    @staticmethod
+    def _blob(forwarded: dict) -> str:
+        return " ".join(f"{name}:{value}" for name, value in forwarded.items())
+
+    @pytest.mark.asyncio
+    async def test_authorization_bearer_virtual_key_is_rejected_not_forwarded(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"authorization", f"Bearer {self.VKEY}".encode()), (b"content-type", b"application/json")],
+        )
+        assert forwarded is None, "credential-less request must never reach the upstream forwarder"
+        assert raised is not None and raised.status_code == 401
+        assert "ANTHROPIC_API_KEY" in str(raised.detail) and "use_in_pass_through" in str(raised.detail)
+
+    @pytest.mark.asyncio
+    async def test_x_api_key_virtual_key_is_rejected_not_forwarded(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"x-api-key", self.VKEY.encode()), (b"content-type", b"application/json")],
+        )
+        assert forwarded is None, "a virtual key that authenticated via x-api-key must be stripped, not forwarded"
+        assert raised is not None and raised.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_x_litellm_api_key_virtual_key_is_rejected_not_forwarded(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"x-litellm-api-key", self.VKEY.encode()), (b"content-type", b"application/json")],
+        )
+        assert forwarded is None, "credential-less request must never reach the upstream forwarder"
+        assert raised is not None and raised.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_master_key_in_authorization_is_rejected_not_forwarded(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"authorization", b"Bearer sk-master-1234"), (b"content-type", b"application/json")],
+            authenticated=UserAPIKeyAuth(api_key="sk-master-1234", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+        assert forwarded is None, "the master key must never reach Anthropic"
+        assert raised is not None and raised.status_code == 401
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("header", "value"),
+        [
+            pytest.param(b"x-api-key", b"sk-ant-api03-callers-own-key", id="x-api-key"),
+            pytest.param(b"authorization", b"Bearer sk-ant-api03-callers-own-key", id="authorization"),
+        ],
+    )
+    async def test_without_a_master_key_the_callers_own_anthropic_key_still_forwards(
+        self, monkeypatch, header: bytes, value: bytes
+    ):
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_auth", None)
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(header, value), (b"anthropic-version", b"2023-06-01"), (b"content-type", b"application/json")],
+            authenticated=UserAPIKeyAuth(api_key="sk-ant-api03-callers-own-key", user_role=LitellmUserRoles.INTERNAL_USER),
+            master_key=None,
+        )
+        assert raised is None, "with no master key the proxy authenticated nothing, so nothing of the caller's is a LiteLLM secret"
+        assert forwarded is not None
+        assert forwarded.get(header.decode()) == value.decode()
+
+    @pytest.mark.asyncio
+    async def test_without_a_master_key_a_custom_auth_credential_is_still_stripped(self, monkeypatch):
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_auth", AsyncMock())
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"authorization", b"Bearer sk-custom-auth-token"), (b"anthropic-version", b"2023-06-01")],
+            authenticated=UserAPIKeyAuth(api_key="sk-custom-auth-token", user_role=LitellmUserRoles.INTERNAL_USER),
+            master_key=None,
+        )
+        assert raised is not None and raised.status_code == 401
+        assert forwarded is None
+
+    @pytest.mark.asyncio
+    async def test_without_a_master_key_an_oauth2_token_is_still_stripped(self, monkeypatch):
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"enable_oauth2_auth": True})
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_auth", None)
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"authorization", b"Bearer oauth2-access-token"), (b"anthropic-version", b"2023-06-01")],
+            authenticated=UserAPIKeyAuth(api_key="oauth2-access-token", user_role=LitellmUserRoles.INTERNAL_USER),
+            master_key=None,
+        )
+        assert raised is not None and raised.status_code == 401
+        assert forwarded is None
+
+    @pytest.mark.asyncio
+    async def test_byo_anthropic_oauth_token_still_forwards_without_virtual_key(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [
+                (b"x-litellm-api-key", self.VKEY.encode()),
+                (b"authorization", b"Bearer sk-ant-oat01-caller-oauth-token"),
+                (b"anthropic-version", b"2023-06-01"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("authorization") == "Bearer sk-ant-oat01-caller-oauth-token"
+        assert forwarded.get("anthropic-version") == "2023-06-01"
+        assert "x-litellm-api-key" not in forwarded
+        assert self.VKEY not in self._blob(forwarded)
+
+    @pytest.mark.asyncio
+    async def test_byo_x_api_key_still_forwards_without_virtual_key(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [
+                (b"authorization", f"Bearer {self.VKEY}".encode()),
+                (b"x-api-key", b"sk-ant-api03-caller-own-key"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("x-api-key") == "sk-ant-api03-caller-own-key"
+        assert "authorization" not in forwarded
+        assert self.VKEY not in self._blob(forwarded)
+
+    @pytest.mark.asyncio
+    async def test_custom_auth_caller_keeps_own_authorization_token(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"authorization", b"Bearer sk-ant-oat01-caller-oauth-token"), (b"content-type", b"application/json")],
+            authenticated=UserAPIKeyAuth(api_key=None),
+            master_key=None,
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("authorization") == "Bearer sk-ant-oat01-caller-oauth-token"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "credential_header",
+        sorted(SpecialHeaders.litellm_credential_header_names() - {"authorization", "x-api-key", "x-litellm-api-key"}),
+    )
+    async def test_every_non_anthropic_credential_header_is_dropped_by_name(self, monkeypatch, credential_header):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [
+                (b"x-litellm-api-key", self.VKEY.encode()),
+                (b"x-api-key", b"sk-ant-api03-caller-own-key"),
+                (credential_header.encode(), b"some-distinct-caller-secret-value"),
+                (b"content-type", b"application/json"),
+            ],
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("x-api-key") == "sk-ant-api03-caller-own-key"
+        assert credential_header not in forwarded
+        assert "x-litellm-api-key" not in forwarded
+        assert self.VKEY not in self._blob(forwarded)
+        assert "some-distinct-caller-secret-value" not in self._blob(forwarded)
+
+    @pytest.mark.asyncio
+    async def test_virtual_key_in_operator_configured_header_is_stripped(self, monkeypatch):
+        with mock.patch.dict(  # test-quality-ok: general_settings is the real proxy config surface for litellm_key_header_name; no injection seam exists on this route
+            "litellm.proxy.proxy_server.general_settings",
+            {"litellm_key_header_name": "x-company-key"},
+        ):
+            raised, forwarded = await self._run(
+                monkeypatch,
+                [
+                    (b"x-company-key", f"Bearer {self.VKEY}".encode()),
+                    (b"x-api-key", b"sk-ant-api03-caller-own-key"),
+                    (b"content-type", b"application/json"),
+                ],
+            )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("x-api-key") == "sk-ant-api03-caller-own-key"
+        assert "x-company-key" not in forwarded
+        assert self.VKEY not in self._blob(forwarded)
+
+    @pytest.mark.asyncio
+    async def test_proxy_credential_replaces_virtual_key_sent_as_bearer(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [
+                (b"authorization", f"Bearer {self.VKEY}".encode()),
+                (b"anthropic-version", b"2023-06-01"),
+                (b"content-type", b"application/json"),
+            ],
+            proxy_api_key=self.PROXY_KEY,
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("x-api-key") == self.PROXY_KEY
+        assert "authorization" not in forwarded
+        assert forwarded.get("anthropic-version") == "2023-06-01"
+        assert self.VKEY not in self._blob(forwarded)
+
+    @pytest.mark.asyncio
+    async def test_proxy_credential_replaces_virtual_key_sent_as_x_api_key(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"x-api-key", self.VKEY.encode()), (b"content-type", b"application/json")],
+            proxy_api_key=self.PROXY_KEY,
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("x-api-key") == self.PROXY_KEY
+        assert self.VKEY not in self._blob(forwarded)
+
+    @pytest.mark.asyncio
+    async def test_proxy_credential_wins_over_callers_own_x_api_key(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [
+                (b"x-litellm-api-key", self.VKEY.encode()),
+                (b"x-api-key", b"sk-ant-api03-caller-own-key"),
+                (b"content-type", b"application/json"),
+            ],
+            proxy_api_key=self.PROXY_KEY,
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("x-api-key") == self.PROXY_KEY
+        assert "sk-ant-api03-caller-own-key" not in self._blob(forwarded)
+
+    @pytest.mark.asyncio
+    async def test_x_pass_and_hop_by_hop_handling_is_unchanged(self, monkeypatch):
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [
+                (b"authorization", f"Bearer {self.VKEY}".encode()),
+                (b"x-pass-anthropic-beta", b"interleaved-thinking-2025-05-14"),
+                (b"x-pass-authorization", b"Bearer smuggled"),
+                (b"content-length", b"2"),
+                (b"host", b"proxy.internal"),
+                (b"accept-encoding", b"br"),
+                (b"user-agent", b"curl/8.7.1"),
+            ],
+            proxy_api_key=self.PROXY_KEY,
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("anthropic-beta") == "interleaved-thinking-2025-05-14"
+        assert forwarded.get("user-agent") == "curl/8.7.1"
+        assert "authorization" not in forwarded
+        assert "content-length" not in forwarded
+        assert "host" not in forwarded
+        assert "accept-encoding" not in forwarded
 
 
 class TestVertexPassthroughDefaultLocationOnShortRoutes:
@@ -4614,6 +5276,304 @@ class TestComprehendMedicalProxyRoute:
                 user_api_key_dict=Mock(),
             )
         assert exc_info.value.status_code == 400
+
+
+TRANSCRIBE_UPSTREAM = "https://transcribe.us-west-2.amazonaws.com/"
+
+
+@pytest.fixture
+def transcribe_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    from litellm.proxy.proxy_server import app
+
+    monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    monkeypatch.setitem(
+        app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual", user_id="user-a")
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides, _proxy_general_settings, lambda: {"transcribe_media_buckets": ["bucket"]}
+    )
+    yield TestClient(app)
+
+
+def _owned_job(owner: str | None, status: str = "COMPLETED") -> dict[str, object]:
+    tags = {"Tags": [{"Key": "litellm-owner", "Value": owner}]} if owner is not None else {}
+    return {"TranscriptionJob": {"TranscriptionJobName": "litellm-job-1", "TranscriptionJobStatus": status, **tags}}
+
+
+class TestTranscribeProxyRoute:
+    START_JOB_BODY: Final = MappingProxyType(
+        {
+            "TranscriptionJobName": "litellm-job-1",
+            "LanguageCode": "en-US",
+            "Media": {"MediaFileUri": "s3://bucket/audio.wav"},
+        }
+    )
+    OWNER_TAG: Final = MappingProxyType({"Key": "litellm-owner", "Value": "user-a"})
+
+    def test_signs_and_forwards_start_transcription_job(self, transcribe_client: TestClient) -> None:
+        upstream_body = {
+            "TranscriptionJob": {"TranscriptionJobName": "litellm-job-1", "TranscriptionJobStatus": "IN_PROGRESS"}
+        }
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM).mock(return_value=httpx.Response(200, json=upstream_body))
+            response = transcribe_client.post(
+                "/transcribe/StartTranscriptionJob",
+                json=dict(self.START_JOB_BODY),
+                headers={"Authorization": "Bearer sk-virtual"},
+            )
+
+        assert (response.status_code, response.json()) == (200, upstream_body)
+        targets = [call.request.headers["x-amz-target"] for call in route.calls]
+        assert targets[0] == "Transcribe.StartTranscriptionJob"
+        assert set(targets[1:]) <= {"Transcribe.GetTranscriptionJob"}
+        sent = route.calls[0].request
+        assert json.loads(sent.content) == {**dict(self.START_JOB_BODY), "Tags": [dict(self.OWNER_TAG)]}
+        assert sent.headers["content-type"] == "application/x-amz-json-1.1"
+        assert sent.headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=test-access-key/")
+        assert "/us-west-2/transcribe/aws4_request" in sent.headers["authorization"]
+        assert "x-amz-date" in sent.headers
+
+    @pytest.mark.parametrize(
+        "body, member",
+        [
+            ({"Media": {"MediaFileUri": "s3://other-tenant/audio.wav"}}, "Media.MediaFileUri"),
+            ({"OutputBucketName": "other-tenant"}, "OutputBucketName"),
+            ({"DataAccessRoleArn": "arn:aws:iam::123456789012:role/reader"}, "DataAccessRoleArn"),
+        ],
+    )
+    def test_storage_outside_the_listed_buckets_is_refused_before_signing(
+        self, transcribe_client: TestClient, body: dict[str, object], member: str
+    ) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post("/transcribe/StartTranscriptionJob", json={**dict(self.START_JOB_BODY), **body})
+
+        assert response.status_code == 403
+        assert member in response.json()["detail"]
+        assert not route.called
+
+    def test_start_needs_a_bucket_list_unless_the_caller_is_a_proxy_admin(
+        self, transcribe_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.proxy_server import app
+
+        monkeypatch.setitem(app.dependency_overrides, _proxy_general_settings, lambda: {})
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM).mock(return_value=httpx.Response(200, json=_owned_job("admin")))
+            refused = transcribe_client.post("/transcribe/StartTranscriptionJob", json=dict(self.START_JOB_BODY))
+            monkeypatch.setitem(
+                app.dependency_overrides,
+                user_api_key_auth,
+                lambda: UserAPIKeyAuth(api_key="sk-admin", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            )
+            allowed = transcribe_client.post("/transcribe/StartTranscriptionJob", json=dict(self.START_JOB_BODY))
+
+        assert refused.status_code == 403
+        assert "transcribe_media_buckets" in refused.json()["detail"]
+        assert allowed.status_code == 200
+        assert route.calls[0].request.headers["x-amz-target"] == "Transcribe.StartTranscriptionJob"
+
+    def test_the_caller_cannot_forge_the_owner_tag(self, transcribe_client: TestClient) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post(
+                "/transcribe/StartTranscriptionJob",
+                json={**dict(self.START_JOB_BODY), "Tags": [{"Key": "litellm-owner", "Value": "user-b"}]},
+            )
+
+        assert response.status_code == 400
+        assert "litellm-owner" in response.json()["detail"]
+        assert not route.called
+
+    def test_sdk_route_reads_operation_from_x_amz_target_and_resigns(self, transcribe_client: TestClient) -> None:
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM).mock(return_value=httpx.Response(200, json=_owned_job("user-a")))
+            response = transcribe_client.post(
+                "/transcribe",
+                json={"TranscriptionJobName": "litellm-job-1"},
+                headers={
+                    "Authorization": "AWS4-HMAC-SHA256 Credential=sk-virtual/20260101/us-west-2/transcribe/aws4_request",
+                    "X-Amz-Target": "Transcribe.GetTranscriptionJob",
+                    "Content-Type": "application/x-amz-json-1.1",
+                },
+            )
+
+        assert (response.status_code, response.json()) == (200, _owned_job("user-a"))
+        assert [call.request.headers["x-amz-target"] for call in route.calls] == ["Transcribe.GetTranscriptionJob"] * 2
+        sent = route.calls.last.request
+        assert "Credential=test-access-key/" in sent.headers["authorization"]
+        assert "sk-virtual" not in sent.headers["authorization"]
+
+    @pytest.mark.parametrize("operation", ["GetTranscriptionJob", "DeleteTranscriptionJob"])
+    @pytest.mark.parametrize("owner", ["user-b", None])
+    def test_jobs_started_by_others_are_not_reachable(
+        self, transcribe_client: TestClient, operation: str, owner: str | None
+    ) -> None:
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM).mock(return_value=httpx.Response(200, json=_owned_job(owner)))
+            response = transcribe_client.post(
+                f"/transcribe/{operation}", json={"TranscriptionJobName": "litellm-job-1"}
+            )
+
+        assert response.status_code == 404
+        assert [call.request.headers["x-amz-target"] for call in route.calls] == ["Transcribe.GetTranscriptionJob"]
+
+    def test_the_owner_may_delete_the_job(self, transcribe_client: TestClient) -> None:
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            route.side_effect = [httpx.Response(200, json=_owned_job("user-a")), httpx.Response(200, json={})]
+            response = transcribe_client.post(
+                "/transcribe/DeleteTranscriptionJob", json={"TranscriptionJobName": "litellm-job-1"}
+            )
+
+        assert (response.status_code, response.json()) == (200, {})
+        assert [call.request.headers["x-amz-target"] for call in route.calls] == [
+            "Transcribe.GetTranscriptionJob",
+            "Transcribe.DeleteTranscriptionJob",
+        ]
+
+    @pytest.mark.parametrize("operation", ["ListTranscriptionJobs", "ListVocabularies", "DeleteVocabulary"])
+    def test_account_wide_operations_need_a_proxy_admin(self, transcribe_client: TestClient, operation: str) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post(f"/transcribe/{operation}", json={})
+
+        assert response.status_code == 403
+        assert operation in response.json()["detail"]
+        assert not route.called
+
+    def test_a_proxy_admin_reaches_account_wide_operations(
+        self, transcribe_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy._types import LitellmUserRoles
+        from litellm.proxy.proxy_server import app
+
+        monkeypatch.setitem(
+            app.dependency_overrides,
+            user_api_key_auth,
+            lambda: UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.post(TRANSCRIBE_UPSTREAM).mock(
+                return_value=httpx.Response(200, json={"TranscriptionJobSummaries": []})
+            )
+            response = transcribe_client.post("/transcribe/ListTranscriptionJobs", json={})
+
+        assert (response.status_code, response.json()) == (200, {"TranscriptionJobSummaries": []})
+
+    def test_upstream_error_status_and_body_are_returned(self, transcribe_client: TestClient) -> None:
+        aws_error = {"__type": "BadRequestException", "Message": "The requested job couldn't be found."}
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.post(TRANSCRIBE_UPSTREAM).mock(return_value=httpx.Response(400, json=aws_error))
+            response = transcribe_client.post(
+                "/transcribe/StartTranscriptionJob",
+                json={**dict(self.START_JOB_BODY), "TranscriptionJobName": "missing"},
+            )
+
+        assert (response.status_code, response.json()) == (400, aws_error)
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            "Start-Transcription-Job",
+            "Transcribe.StartTranscriptionJob",
+            "a" * 200,
+            "starttranscriptionjob",
+            "DetectEntitiesV2",
+        ],
+    )
+    def test_rejects_unsupported_operations_without_calling_aws(
+        self, transcribe_client: TestClient, operation: str
+    ) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post(f"/transcribe/{operation}", json={})
+
+        assert response.status_code == 400
+        assert "Unsupported Amazon Transcribe operation" in response.json()["detail"]
+        assert not route.called
+
+    @pytest.mark.parametrize(
+        "raw_body",
+        ['{"MaxResults": 5, "stream": true}', '{"MaxResults": 5, "stream": false}', '["x"]', "not json"],
+    )
+    def test_rejects_bad_bodies_without_calling_aws(self, transcribe_client: TestClient, raw_body: str) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post(
+                "/transcribe/GetTranscriptionJob", content=raw_body, headers={"Content-Type": "application/json"}
+            )
+
+        assert response.status_code == 400
+        assert not route.called
+
+    def test_missing_region_returns_400_without_calling_aws(
+        self, transcribe_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in ("AWS_REGION_NAME", "AWS_REGION", "AWS_DEFAULT_REGION"):
+            monkeypatch.delenv(name, raising=False)
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post("/transcribe/GetTranscriptionJob", json={})
+
+        assert response.status_code == 400
+        assert "AWS region" in response.json()["detail"]
+        assert not route.called
+
+    @pytest.mark.parametrize(
+        ("operation", "body", "detail_fragment"),
+        [
+            ("StartMedicalTranscriptionJob", {"MedicalTranscriptionJobName": "j"}, "StartMedicalTranscriptionJob"),
+            ("StartCallAnalyticsJob", {"CallAnalyticsJobName": "j"}, "StartCallAnalyticsJob"),
+            ("StartMedicalScribeJob", {"MedicalScribeJobName": "j"}, "StartMedicalScribeJob"),
+            ("StartTranscriptionJob", {"ContentRedaction": {"RedactionType": "PII"}}, "ContentRedaction"),
+            ("StartTranscriptionJob", {"ToxicityDetection": [{"ToxicityCategories": ["ALL"]}]}, "ToxicityDetection"),
+            ("StartTranscriptionJob", {"ModelSettings": {"LanguageModelName": "clm"}}, "LanguageModelName"),
+        ],
+    )
+    def test_rejects_unpriced_billable_jobs_without_calling_aws(
+        self, transcribe_client: TestClient, operation: str, body: dict[str, object], detail_fragment: str
+    ) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post(f"/transcribe/{operation}", json={**dict(self.START_JOB_BODY), **body})
+
+        assert response.status_code == 400
+        assert detail_fragment in response.json()["detail"]
+        assert not route.called
+
+    def test_rejects_start_transcription_job_when_the_cost_map_has_no_rate(
+        self, transcribe_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delitem(litellm.model_cost, "transcribe/StartTranscriptionJob")
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post("/transcribe/StartTranscriptionJob", json=dict(self.START_JOB_BODY))
+
+        assert response.status_code == 400
+        assert "model cost map" in response.json()["detail"]
+        assert not route.called
+
+    @pytest.mark.parametrize("target_header", ["", "Transcribe", "ComprehendMedical_20181030.DetectPHI", "Transcribe."])
+    def test_sdk_route_rejects_bad_x_amz_target(self, transcribe_client: TestClient, target_header: str) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            route = upstream.post(TRANSCRIBE_UPSTREAM)
+            response = transcribe_client.post("/transcribe", json={}, headers={"X-Amz-Target": target_header})
+
+        assert response.status_code == 400
+        assert "X-Amz-Target" in response.json()["detail"]
+        assert not route.called
+
+    def test_transcribe_is_a_mapped_pass_through_route(self) -> None:
+        from litellm.proxy._types import LiteLLMRoutes
+
+        assert "/transcribe" in LiteLLMRoutes.mapped_pass_through_routes.value
 
 
 LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
@@ -5178,6 +6138,186 @@ class TestRouterModelRelayUpstreamContract:
         assert result.headers["x-ms-request-id"] == "req-1"
 
 
+NIM_INFER_BODY = {
+    "input": [
+        {"type": "image_url", "url": "data:image/png;base64,AAAA"},
+        {"type": "image_url", "url": "data:image/png;base64,BBBB"},
+    ]
+}
+
+
+class TestNvidiaNimProxyRoute:
+    def _request(self) -> MagicMock:
+        request = MagicMock(spec=Request)
+        request.method = "POST"
+        request.headers = {"content-type": "application/json"}
+        request.query_params = {}
+        return request
+
+    def _recording_router(self, captured: list[dict], deployments: dict[str, str]):
+        class RecordingRouter:
+            def get_model_list(self):
+                return [{"model_name": name, "litellm_params": {"model": model}} for name, model in deployments.items()]
+
+            async def allm_passthrough_route(self, **kwargs):
+                captured.append(kwargs)
+                return httpx.Response(
+                    200, json={"data": [{"index": 0, "bounding_boxes": {}}]}, headers={"x-nim-request": "r1"}
+                )
+
+        return RecordingRouter()
+
+    async def _relay(self, llm_router, endpoint: str, body: dict, user_api_key_dict=None) -> Response:
+        return await relay_nvidia_nim_request(
+            llm_router=llm_router,
+            endpoint=endpoint,
+            request=self._request(),
+            request_body=dict(body),
+            user_api_key_dict=user_api_key_dict or UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    @pytest.mark.asyncio
+    async def test_model_group_in_the_path_selects_the_deployment_and_the_body_stays_model_free(self):
+        captured: list[dict] = []
+        router = self._recording_router(
+            captured,
+            {
+                "nim-page-elements": "nvidia_nim/nvidia/nemoretriever-page-elements-v2",
+                "nim-table": "nvidia_nim/nvidia/nemoretriever-table-structure-v1",
+            },
+        )
+
+        result = await self._relay(
+            router,
+            "nim-page-elements/v1/infer",
+            NIM_INFER_BODY,
+            UserAPIKeyAuth(api_key="hashed-token", team_id="team-1"),
+        )
+
+        (relay,) = captured
+        assert relay["model"] == "nim-page-elements"
+        assert relay["endpoint"] == "nim-page-elements/v1/infer"
+        assert relay["method"] == "POST"
+        assert relay["json"] == NIM_INFER_BODY
+        assert "model" not in relay["json"]
+        assert relay["litellm_metadata"]["user_api_key_team_id"] == "team-1"
+        assert result.status_code == 200
+        assert json.loads(result.body) == {"data": [{"index": 0, "bounding_boxes": {}}]}
+        assert result.headers["x-nim-request"] == "r1"
+
+    @pytest.mark.asyncio
+    async def test_model_group_with_a_slash_is_matched_as_the_longest_leading_path(self):
+        captured: list[dict] = []
+        router = self._recording_router(
+            captured, {"nvidia/nemoretriever-page-elements-v2": "nvidia_nim/nvidia/nemoretriever-page-elements-v2"}
+        )
+
+        await self._relay(router, "nvidia/nemoretriever-page-elements-v2/v1/infer", NIM_INFER_BODY)
+
+        assert captured[0]["model"] == "nvidia/nemoretriever-page-elements-v2"
+
+    @pytest.mark.asyncio
+    async def test_custom_llm_provider_marks_a_deployment_as_nim_without_the_model_prefix(self):
+        captured: list[dict] = []
+
+        class ProviderRouter:
+            def get_model_list(self):
+                return [
+                    {
+                        "model_name": "page-elements",
+                        "litellm_params": {
+                            "model": "nvidia/nemoretriever-page-elements-v2",
+                            "custom_llm_provider": "nvidia_nim",
+                        },
+                    }
+                ]
+
+            async def allm_passthrough_route(self, **kwargs):
+                captured.append(kwargs)
+                return httpx.Response(200, json={"data": []})
+
+        await self._relay(ProviderRouter(), "page-elements/v1/infer", NIM_INFER_BODY)
+
+        assert captured[0]["model"] == "page-elements"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "endpoint",
+        ["v1/infer", "unknown-group/v1/infer", "nim-page-elements-v2/v1/infer", "gpt-4o/v1/infer"],
+    )
+    async def test_path_without_a_nim_model_group_is_rejected_before_any_upstream_call(self, endpoint):
+        captured: list[dict] = []
+        router = self._recording_router(
+            captured,
+            {"nim-page-elements": "nvidia_nim/nvidia/nemoretriever-page-elements-v2", "gpt-4o": "openai/gpt-4o"},
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await self._relay(router, endpoint, NIM_INFER_BODY)
+
+        assert exc_info.value.status_code == 400
+        assert captured == []
+
+    @pytest.mark.asyncio
+    async def test_a_group_mixing_nim_and_other_deployments_is_rejected_before_any_upstream_call(self):
+        captured: list[dict] = []
+
+        class MixedRouter:
+            def get_model_list(self):
+                return [
+                    {
+                        "model_name": "detect",
+                        "litellm_params": {"model": "nvidia_nim/nvidia/nemoretriever-page-elements-v2"},
+                    },
+                    {"model_name": "detect", "litellm_params": {"model": "openai/gpt-4o"}},
+                ]
+
+            async def allm_passthrough_route(self, **kwargs):
+                captured.append(kwargs)
+                return httpx.Response(200, json={"data": []})
+
+        with pytest.raises(HTTPException) as exc_info:
+            await self._relay(MixedRouter(), "detect/v1/infer", NIM_INFER_BODY)
+
+        assert exc_info.value.status_code == 400
+        assert captured == []
+
+    @pytest.mark.asyncio
+    async def test_no_router_is_rejected_before_any_upstream_call(self):
+        with pytest.raises(HTTPException) as exc_info:
+            await self._relay(None, "nim-page-elements/v1/infer", NIM_INFER_BODY)
+
+        assert exc_info.value.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_upstream_rejection_is_relayed_with_its_status_body_and_headers(self):
+        upstream_body = {"detail": "input[0].url must be a data URL"}
+
+        class RejectingRouter:
+            def get_model_list(self):
+                return [
+                    {
+                        "model_name": "nim-page-elements",
+                        "litellm_params": {"model": "nvidia_nim/nvidia/nemoretriever-page-elements-v2"},
+                    }
+                ]
+
+            async def allm_passthrough_route(self, **kwargs):
+                upstream_request = httpx.Request("POST", "http://nim.internal:8000/v1/infer")
+                upstream = httpx.Response(
+                    422, json=upstream_body, headers={"x-nim-request": "r2"}, request=upstream_request
+                )
+                raise httpx.HTTPStatusError("422", request=upstream_request, response=upstream)
+
+        result = await self._relay(
+            RejectingRouter(), "nim-page-elements/v1/infer", {"input": [{"type": "image_url", "url": "x"}]}
+        )
+
+        assert result.status_code == 422
+        assert json.loads(result.body) == upstream_body
+        assert result.headers["x-nim-request"] == "r2"
+
+
 @pytest.mark.asyncio
 async def test_bedrock_count_tokens_error_forwards_provider_headers():
     """The count tokens route converts BedrockError into an HTTPException, and dropping the
@@ -5297,6 +6437,601 @@ class TestAzureRelayDeploymentSegment:
         assert [call["model"] for call in captured] == ["gpt", "gpt"]
 
 
+AZURE_SPEECH_SHORT_AUDIO_ENDPOINT: Final = "/speech/recognition/conversation/cognitiveservices/v1"
+AZURE_SPEECH_BATCH_ENDPOINT: Final = "/speechtotext/v3.2/transcriptions"
+AZURE_SPEECH_FAST_ENDPOINT: Final = "/speechtotext/transcriptions:transcribe"
+AZURE_SPEECH_PCM16_HEADER: Final = (
+    b"RIFF\x24\x0c\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x0c\x00\x00"
+)
+AZURE_SPEECH_WAV_BYTES: Final = AZURE_SPEECH_PCM16_HEADER + b"\x00" * 3072
+AZURE_SPEECH_WAV_SECONDS: Final = 3072 / (16000 * 2)
+AZURE_SPEECH_NON_UTF8_WAV_BYTES: Final = AZURE_SPEECH_PCM16_HEADER + bytes(range(256)) * 12
+AZURE_SPEECH_TRANSCRIPT: Final = {"RecognitionStatus": "Success", "DisplayText": "The eagle has landed."}
+
+
+def _azure_speech_test_client(monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth) -> TestClient:
+    from litellm.proxy.proxy_server import app
+
+    monkeypatch.setenv("AZURE_SPEECH_API_KEY", "server-subscription-key")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+    monkeypatch.delenv("AZURE_SPEECH_API_BASE", raising=False)
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+    return TestClient(app)
+
+
+@pytest.fixture
+def azure_speech_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    yield _azure_speech_test_client(monkeypatch, UserAPIKeyAuth(api_key="sk-virtual"))
+
+
+@pytest.fixture
+def azure_speech_admin_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    yield _azure_speech_test_client(
+        monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+
+
+class TestAzureSpeechProxyRoute:
+    """Drives the real FastAPI route with respx standing in for the Azure hosts only."""
+
+    def test_short_audio_forwards_raw_wav_bytes_with_server_key(self, azure_speech_client: TestClient) -> None:
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(
+                f"https://eastus.stt.speech.microsoft.com{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}"
+            ).mock(return_value=httpx.Response(200, json=AZURE_SPEECH_TRANSCRIPT))
+
+            response = azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}",
+                params={"language": "en-US", "format": "detailed"},
+                content=AZURE_SPEECH_WAV_BYTES,
+                headers={
+                    "Content-Type": "audio/wav; codecs=audio/pcm; samplerate=16000",
+                    "Authorization": "Bearer sk-virtual",
+                    "Ocp-Apim-Subscription-Key": "caller-supplied-key",
+                    "x-pass-ocp-apim-subscription-key": "caller-supplied-key",
+                },
+            )
+
+        assert (response.status_code, response.json()) == (200, AZURE_SPEECH_TRANSCRIPT)
+        sent = route.calls.last.request
+        assert sent.content == AZURE_SPEECH_WAV_BYTES
+        assert dict(sent.url.params) == {"language": "en-US", "format": "detailed"}
+        assert sent.headers["ocp-apim-subscription-key"] == "server-subscription-key"
+        assert sent.headers["content-type"] == "audio/wav; codecs=audio/pcm; samplerate=16000"
+        assert "authorization" not in sent.headers
+        assert "caller-supplied-key" not in repr(sent.headers)
+
+    def test_admin_batch_job_creation_goes_to_the_cognitive_services_host(
+        self, azure_speech_admin_client: TestClient
+    ) -> None:
+        body: Final = {"contentUrls": ["https://example.com/a.wav"], "locale": "en-US", "displayName": "job"}
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(f"https://eastus.api.cognitive.microsoft.com{AZURE_SPEECH_BATCH_ENDPOINT}").mock(
+                return_value=httpx.Response(201, json={"self": "https://eastus.api.cognitive.microsoft.com/x"})
+            )
+
+            response = azure_speech_admin_client.post(
+                f"/azure_speech{AZURE_SPEECH_BATCH_ENDPOINT}",
+                json=body,
+                headers={"Authorization": "Bearer sk-admin"},
+            )
+
+        assert response.status_code == 201
+        sent = route.calls.last.request
+        assert json.loads(sent.content) == body
+        assert sent.headers["ocp-apim-subscription-key"] == "server-subscription-key"
+        assert "authorization" not in sent.headers
+
+    @pytest.mark.parametrize(
+        "method,endpoint",
+        [
+            ("POST", AZURE_SPEECH_BATCH_ENDPOINT),
+            ("POST", "/speechtotext/v3.2/models"),
+            ("PUT", "/speechtotext/v3.2/endpoints/8a5d3f2c-0b1e-4c7d-9e6f-1234567890ab"),
+            ("GET", AZURE_SPEECH_BATCH_ENDPOINT),
+            ("GET", f"{AZURE_SPEECH_BATCH_ENDPOINT}/8a5d3f2c-0b1e-4c7d-9e6f-1234567890ab/files"),
+            ("PATCH", f"{AZURE_SPEECH_BATCH_ENDPOINT}/8a5d3f2c-0b1e-4c7d-9e6f-1234567890ab"),
+            ("DELETE", f"{AZURE_SPEECH_BATCH_ENDPOINT}/8a5d3f2c-0b1e-4c7d-9e6f-1234567890ab"),
+        ],
+    )
+    def test_non_admin_key_cannot_manage_shared_batch_resources(
+        self, azure_speech_client: TestClient, method: str, endpoint: str
+    ) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(200, json={"status": "Succeeded"}))
+
+            response = azure_speech_client.request(
+                method,
+                f"/azure_speech{endpoint}",
+                json={"contentUrls": ["https://example.com/a.wav"], "locale": "en-US"},
+                headers={"Authorization": "Bearer sk-virtual"},
+            )
+
+        assert response.status_code == 403, response.text
+        assert AZURE_SPEECH_FAST_ENDPOINT in response.text
+        assert not catch_all.called
+
+    def test_non_admin_key_can_still_fast_transcribe_in_the_batch_family(self, azure_speech_client: TestClient) -> None:
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.post(f"https://eastus.api.cognitive.microsoft.com{AZURE_SPEECH_FAST_ENDPOINT}").mock(
+                return_value=httpx.Response(200, json={"durationMilliseconds": 640, "combinedPhrases": []})
+            )
+
+            response = azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_FAST_ENDPOINT}",
+                params={"api-version": "2024-11-15"},
+                files={"audio": ("eagle.wav", AZURE_SPEECH_WAV_BYTES, "audio/wav")},
+                data={"definition": json.dumps({"locales": ["en-US"]})},
+                headers={"Authorization": "Bearer sk-virtual"},
+            )
+
+        assert response.status_code == 200
+
+    def test_admin_key_reads_and_deletes_batch_jobs(self, azure_speech_admin_client: TestClient) -> None:
+        job_path: Final = f"{AZURE_SPEECH_BATCH_ENDPOINT}/8a5d3f2c-0b1e-4c7d-9e6f-1234567890ab"
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.get(f"https://eastus.api.cognitive.microsoft.com{job_path}").mock(
+                return_value=httpx.Response(200, json={"status": "Succeeded"})
+            )
+            upstream.delete(f"https://eastus.api.cognitive.microsoft.com{job_path}").mock(
+                return_value=httpx.Response(204)
+            )
+
+            statuses = [
+                azure_speech_admin_client.get(f"/azure_speech{job_path}", headers={"Authorization": "Bearer sk-admin"}),
+                azure_speech_admin_client.delete(
+                    f"/azure_speech{job_path}", headers={"Authorization": "Bearer sk-admin"}
+                ),
+            ]
+
+        assert [r.status_code for r in statuses] == [200, 204]
+
+    def test_fast_transcription_multipart_upload_is_forwarded_byte_for_byte(
+        self, azure_speech_client: TestClient
+    ) -> None:
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(f"https://eastus.api.cognitive.microsoft.com{AZURE_SPEECH_FAST_ENDPOINT}").mock(
+                return_value=httpx.Response(200, json={"durationMilliseconds": 640, "combinedPhrases": []})
+            )
+
+            response = azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_FAST_ENDPOINT}",
+                params={"api-version": "2024-11-15"},
+                files={"audio": ("eagle.wav", AZURE_SPEECH_NON_UTF8_WAV_BYTES, "audio/wav")},
+                data={"definition": json.dumps({"locales": ["en-US"]})},
+                headers={"Authorization": "Bearer sk-virtual"},
+            )
+
+        assert response.status_code == 200
+        sent = route.calls.last.request
+        assert sent.headers["content-type"].startswith("multipart/form-data; boundary=")
+        assert dict(sent.url.params) == {"api-version": "2024-11-15"}
+        assert AZURE_SPEECH_NON_UTF8_WAV_BYTES in sent.content
+        assert b'name="definition"' in sent.content
+        assert sent.headers["ocp-apim-subscription-key"] == "server-subscription-key"
+        assert "authorization" not in sent.headers
+
+    def test_batch_get_is_forwarded_with_the_job_id_path(self, azure_speech_admin_client: TestClient) -> None:
+        job_path: Final = f"{AZURE_SPEECH_BATCH_ENDPOINT}/8a5d3f2c-0b1e-4c7d-9e6f-1234567890ab/files"
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.get(f"https://eastus.api.cognitive.microsoft.com{job_path}").mock(
+                return_value=httpx.Response(200, json={"values": []})
+            )
+
+            response = azure_speech_admin_client.get(
+                f"/azure_speech{job_path}", headers={"Authorization": "Bearer sk-admin"}
+            )
+
+        assert (response.status_code, response.json()) == (200, {"values": []})
+        assert route.calls.last.request.headers["ocp-apim-subscription-key"] == "server-subscription-key"
+
+    @pytest.mark.parametrize("method", ["GET", "POST"])
+    def test_batch_requests_are_logged_as_azure_speech_not_assemblyai(
+        self, azure_speech_admin_client: TestClient, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        from litellm.integrations.custom_logger import CustomLogger
+
+        class _Recorder(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.payloads: list[dict[str, object]] = []  # mutable-ok: test recorder accumulates callback payloads
+
+            async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+                self.payloads.append(kwargs["standard_logging_object"])
+
+        recorder: Final = _Recorder()
+        monkeypatch.setattr(litellm, "_async_success_callback", [*litellm._async_success_callback, recorder])
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.request(method, f"https://eastus.api.cognitive.microsoft.com{AZURE_SPEECH_BATCH_ENDPOINT}").mock(
+                return_value=httpx.Response(200, json={"values": []})
+            )
+
+            response = azure_speech_admin_client.request(
+                method,
+                f"/azure_speech{AZURE_SPEECH_BATCH_ENDPOINT}",
+                json={"locale": "en-US"} if method == "POST" else None,
+                headers={"Authorization": "Bearer sk-admin"},
+            )
+
+        assert response.status_code == 200
+        assert [(p["model"], p["custom_llm_provider"], p["response_cost"]) for p in recorder.payloads] == [
+            ("azure_speech/batch-transcription", "azure_speech", 0.0)
+        ]
+
+    def test_fast_transcription_spend_is_priced_from_duration_milliseconds(
+        self, azure_speech_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.integrations.custom_logger import CustomLogger
+
+        class _Recorder(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.payloads: list[dict[str, object]] = []  # mutable-ok: test recorder accumulates callback payloads
+
+            async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+                self.payloads.append(kwargs["standard_logging_object"])
+
+        recorder: Final = _Recorder()
+        monkeypatch.setattr(litellm, "_async_success_callback", [*litellm._async_success_callback, recorder])
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "azure/speech/azure-stt",
+            {
+                "litellm_provider": "azure",
+                "mode": "audio_transcription",
+                "input_cost_per_second": 0.25,
+                "output_cost_per_second": 0.0,
+            },
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.post(f"https://eastus.api.cognitive.microsoft.com{AZURE_SPEECH_FAST_ENDPOINT}").mock(
+                return_value=httpx.Response(200, json={"durationMilliseconds": 5061, "combinedPhrases": []})
+            )
+
+            response = azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_FAST_ENDPOINT}",
+                params={"api-version": "2024-11-15"},
+                files={"audio": ("eagle.wav", AZURE_SPEECH_WAV_BYTES, "audio/wav")},
+                data={"definition": json.dumps({"locales": ["en-US"]})},
+                headers={"Authorization": "Bearer sk-virtual"},
+            )
+
+        assert response.status_code == 200
+        assert [(p["model"], p["custom_llm_provider"]) for p in recorder.payloads] == [
+            ("azure_speech/fast-transcription", "azure_speech")
+        ]
+        assert recorder.payloads[0]["response_cost"] == pytest.approx(5.061 * 0.25)
+
+    def test_short_audio_spend_is_priced_from_the_recognized_duration(
+        self, azure_speech_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.integrations.custom_logger import CustomLogger
+
+        class _Recorder(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.payloads: list[dict[str, object]] = []  # mutable-ok: test recorder accumulates callback payloads
+
+            async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+                self.payloads.append(kwargs["standard_logging_object"])
+
+        recorder: Final = _Recorder()
+        monkeypatch.setattr(litellm, "_async_success_callback", [*litellm._async_success_callback, recorder])
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "azure/speech/azure-stt",
+            {
+                "litellm_provider": "azure",
+                "mode": "audio_transcription",
+                "input_cost_per_second": 0.25,
+                "output_cost_per_second": 0.0,
+            },
+        )
+        transcript: Final = {**AZURE_SPEECH_TRANSCRIPT, "Offset": 10_000_000, "Duration": 30_000_000}
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.post(f"https://eastus.stt.speech.microsoft.com{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}").mock(
+                return_value=httpx.Response(200, json=transcript)
+            )
+
+            response = azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}",
+                content=AZURE_SPEECH_WAV_BYTES,
+                headers={"Content-Type": "audio/wav", "Authorization": "Bearer sk-virtual"},
+            )
+
+        assert response.status_code == 200
+        assert [(p["model"], p["custom_llm_provider"]) for p in recorder.payloads] == [
+            ("azure_speech/short-audio", "azure_speech")
+        ]
+        assert recorder.payloads[0]["response_cost"] == pytest.approx(4.0 * 0.25)
+
+    def test_api_base_wins_over_region_for_both_families(
+        self, azure_speech_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AZURE_SPEECH_API_BASE", "https://my-speech.cognitiveservices.azure.com")
+        with respx.mock(assert_all_called=True) as upstream:
+            short_audio = upstream.post(
+                f"https://my-speech.cognitiveservices.azure.com{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}"
+            ).mock(return_value=httpx.Response(200, json=AZURE_SPEECH_TRANSCRIPT))
+            fast = upstream.post(f"https://my-speech.cognitiveservices.azure.com{AZURE_SPEECH_FAST_ENDPOINT}").mock(
+                return_value=httpx.Response(200, json={"durationMilliseconds": 640, "combinedPhrases": []})
+            )
+
+            azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}",
+                content=AZURE_SPEECH_WAV_BYTES,
+                headers={"Content-Type": "audio/wav", "Authorization": "Bearer sk-virtual"},
+            )
+            azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_FAST_ENDPOINT}",
+                params={"api-version": "2024-11-15"},
+                files={"audio": ("eagle.wav", AZURE_SPEECH_WAV_BYTES, "audio/wav")},
+                data={"definition": json.dumps({"locales": ["en-US"]})},
+                headers={"Authorization": "Bearer sk-virtual"},
+            )
+
+        assert short_audio.called and fast.called
+
+    @pytest.mark.parametrize("endpoint", ["openai/deployments/whisper/audio/transcriptions", "speech", "speechtotext"])
+    def test_unknown_path_family_is_rejected_before_any_upstream_call(
+        self, azure_speech_client: TestClient, endpoint: str
+    ) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(200))
+
+            response = azure_speech_client.post(
+                f"/azure_speech/{endpoint}", content=b"x", headers={"Authorization": "Bearer sk-virtual"}
+            )
+
+        assert response.status_code == 400
+        assert not catch_all.called
+
+    def test_missing_region_and_base_is_rejected_before_any_upstream_call(
+        self, azure_speech_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("AZURE_SPEECH_REGION")
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(200))
+
+            response = azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}",
+                content=AZURE_SPEECH_WAV_BYTES,
+                headers={"Content-Type": "audio/wav", "Authorization": "Bearer sk-virtual"},
+            )
+
+        assert response.status_code == 400
+        assert "AZURE_SPEECH_REGION" in response.text
+        assert not catch_all.called
+
+    def test_missing_api_key_is_rejected_before_any_upstream_call(
+        self, azure_speech_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("AZURE_SPEECH_API_KEY")
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(200))
+
+            response = azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}",
+                content=AZURE_SPEECH_WAV_BYTES,
+                headers={"Content-Type": "audio/wav", "Authorization": "Bearer sk-virtual"},
+            )
+
+        assert response.status_code == 400
+        assert "AZURE_SPEECH_API_KEY" in response.text
+        assert not catch_all.called
+
+    def test_azure_speech_is_a_mapped_pass_through_route(self) -> None:
+        from litellm.proxy._types import LiteLLMRoutes
+
+        assert "/azure_speech" in LiteLLMRoutes.mapped_pass_through_routes.value
+
+    def test_short_audio_with_no_recognized_speech_is_billed_for_the_uploaded_audio(
+        self, azure_speech_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.integrations.custom_logger import CustomLogger
+
+        class _Recorder(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.payloads: list[dict[str, object]] = []  # mutable-ok: test recorder accumulates callback payloads
+
+            async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+                self.payloads.append(kwargs["standard_logging_object"])
+
+        recorder: Final = _Recorder()
+        monkeypatch.setattr(litellm, "_async_success_callback", [*litellm._async_success_callback, recorder])
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "azure/speech/azure-stt",
+            {
+                "litellm_provider": "azure",
+                "mode": "audio_transcription",
+                "input_cost_per_second": 0.25,
+                "output_cost_per_second": 0.0,
+            },
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.post(f"https://eastus.stt.speech.microsoft.com{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}").mock(
+                return_value=httpx.Response(200, json={"RecognitionStatus": "NoMatch", "Offset": 0, "Duration": 0})
+            )
+
+            response = azure_speech_client.post(
+                f"/azure_speech{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}",
+                content=AZURE_SPEECH_WAV_BYTES,
+                headers={"Content-Type": "audio/wav", "Authorization": "Bearer sk-virtual"},
+            )
+
+        assert response.status_code == 200
+        assert [p["model"] for p in recorder.payloads] == ["azure_speech/short-audio"]
+        assert recorder.payloads[0]["response_cost"] == pytest.approx(AZURE_SPEECH_WAV_SECONDS * 0.25)
+
+
+class TestAzureSpeechProxyRoutePathTraversal:
+    """Calls the route function directly because httpx clients resolve dot segments before sending."""
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            f"speech/..{AZURE_SPEECH_BATCH_ENDPOINT}",
+            f"speech/recognition/../..{AZURE_SPEECH_BATCH_ENDPOINT}/",
+            f"speech/./..{AZURE_SPEECH_BATCH_ENDPOINT}/8a5d3f2c-0b1e-4c7d-9e6f-1234567890ab",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_dot_segments_cannot_reach_shared_batch_resources_with_a_non_admin_key(
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str
+    ) -> None:
+        monkeypatch.setenv("AZURE_SPEECH_API_KEY", "server-subscription-key")
+        monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+        monkeypatch.delenv("AZURE_SPEECH_API_BASE", raising=False)
+        request: Final = MagicMock(spec=Request)
+        request.method = "GET"
+
+        with pytest.raises(HTTPException) as denied:
+            await azure_speech_proxy_route(
+                endpoint=endpoint,
+                request=request,
+                fastapi_response=MagicMock(spec=Response),
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-virtual"),
+            )
+
+        assert denied.value.status_code == 403
+        assert AZURE_SPEECH_FAST_ENDPOINT in str(denied.value.detail)
+
+
+def _azure_speech_real_auth_attrs() -> dict[str, object]:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.utils import ProxyLogging
+
+    user_api_key_cache: Final = DualCache()
+    return {
+        "prisma_client": None,
+        "user_api_key_cache": user_api_key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=user_api_key_cache),
+        "master_key": "sk-master-key",
+        "general_settings": {},
+        "llm_model_list": [],
+        "llm_router": None,
+        "open_telemetry_logger": None,
+        "user_custom_auth": None,
+        "jwt_handler": None,
+    }
+
+
+class TestAzureSpeechRawBodyThroughRealAuth:
+    """user_api_key_auth reads the body before the route runs; raw audio must not be parsed as JSON."""
+
+    def _post(
+        self, monkeypatch: pytest.MonkeyPatch, path: str, api_key: str, content_type: str, body: bytes
+    ) -> httpx.Response:
+        from litellm.proxy.proxy_server import app
+
+        monkeypatch.delitem(app.dependency_overrides, user_api_key_auth, raising=False)
+        monkeypatch.setenv("AZURE_SPEECH_API_KEY", "server-subscription-key")
+        monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+        monkeypatch.delenv("AZURE_SPEECH_API_BASE", raising=False)
+        monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        with patch.multiple(  # test-quality-ok: the real user_api_key_auth reads proxy_server module globals (master_key, caches) that have no injection seam
+            "litellm.proxy.proxy_server", **_azure_speech_real_auth_attrs()
+        ):
+            client = TestClient(app)
+            return client.post(
+                path,
+                params={"language": "en-US"},
+                content=body,
+                headers={"Content-Type": content_type, "Authorization": f"Bearer {api_key}"},
+            )
+
+    def _post_wav(
+        self, monkeypatch: pytest.MonkeyPatch, path: str, api_key: str, body: bytes = AZURE_SPEECH_WAV_BYTES
+    ) -> httpx.Response:
+        return self._post(monkeypatch, path, api_key, "audio/wav", body)
+
+    @pytest.mark.parametrize("body", [AZURE_SPEECH_WAV_BYTES, AZURE_SPEECH_NON_UTF8_WAV_BYTES], ids=["ascii", "binary"])
+    def test_master_key_with_raw_wav_body_reaches_azure_without_a_parse_attempt(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, body: bytes
+    ) -> None:
+        with respx.mock(assert_all_called=True) as upstream, caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+            route = upstream.post(
+                f"https://eastus.stt.speech.microsoft.com{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}"
+            ).mock(return_value=httpx.Response(200, json=AZURE_SPEECH_TRANSCRIPT))
+
+            response = self._post_wav(
+                monkeypatch, f"/azure_speech{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}", "sk-master-key", body=body
+            )
+
+        assert (response.status_code, response.json()) == (200, AZURE_SPEECH_TRANSCRIPT)
+        assert route.calls.last.request.content == body
+        assert [record.message for record in caplog.records if "request body" in record.message] == []
+
+    def test_wrong_litellm_key_with_raw_wav_body_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(200))
+
+            response = self._post_wav(monkeypatch, f"/azure_speech{AZURE_SPEECH_SHORT_AUDIO_ENDPOINT}", "sk-wrong")
+
+        assert response.status_code in (400, 401), response.text
+        assert not catch_all.called
+
+    def test_master_key_with_multipart_batch_upload_is_forwarded_byte_for_byte(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        boundary: Final = "lit7939boundary"
+        multipart_body: Final = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"definition\"\r\n\r\n".encode()
+            + json.dumps({"locales": ["en-US"]}).encode()
+            + f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"eagle.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n".encode()
+            + AZURE_SPEECH_NON_UTF8_WAV_BYTES
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(f"https://eastus.api.cognitive.microsoft.com{AZURE_SPEECH_BATCH_ENDPOINT}").mock(
+                return_value=httpx.Response(201, json={"status": "NotStarted"})
+            )
+
+            response = self._post(
+                monkeypatch,
+                f"/azure_speech{AZURE_SPEECH_BATCH_ENDPOINT}",
+                "sk-master-key",
+                f"multipart/form-data; boundary={boundary}",
+                multipart_body,
+            )
+
+        assert (response.status_code, response.json()) == (201, {"status": "NotStarted"})
+        sent = route.calls.last.request
+        assert sent.content == multipart_body
+        assert sent.headers["content-type"] == f"multipart/form-data; boundary={boundary}"
+        assert sent.headers["ocp-apim-subscription-key"] == "server-subscription-key"
+
+    @pytest.mark.parametrize("content_type", ["audio/wav", "multipart/form-data; boundary=x"])
+    def test_wrong_litellm_key_with_multipart_batch_upload_is_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, content_type: str
+    ) -> None:
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(200))
+
+            response = self._post(
+                monkeypatch, f"/azure_speech{AZURE_SPEECH_BATCH_ENDPOINT}", "sk-wrong", content_type, b"--x--\r\n"
+            )
+
+        assert response.status_code in (400, 401), response.text
+        assert not catch_all.called
+
+    def test_audio_content_type_off_the_azure_speech_route_is_still_parsed_as_json(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        response = self._post_wav(monkeypatch, "/v1/chat/completions", "sk-master-key", body=b'{}{"model": "gpt-4o"}')
+
+        assert response.status_code == 400
+        assert "Invalid JSON payload" in response.text
+
+
 class TestTypeSafePassthroughRoute:
     @staticmethod
     def _request(body: object, query_params: Mapping[str, str] | None = None) -> MagicMock:
@@ -5379,144 +7114,3 @@ class TestTypeSafePassthroughRoute:
             custom_llm_provider="typesafe",
             is_streaming_request=False,
         )
-
-
-class TestOpenRouterPassthroughRoute:
-    @staticmethod
-    def _request(body: object, query_params: Mapping[str, str] | None = None) -> MagicMock:
-        request = MagicMock(spec=Request)
-        request.method = "POST"
-        request.query_params = query_params or {}
-        request.json = AsyncMock(return_value=body)
-        return request
-
-    @pytest.fixture
-    def client(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
-        from litellm.proxy.proxy_server import app
-
-        monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-test-key")
-        monkeypatch.setenv("OPENROUTER_API_BASE", "https://openrouter.example/base")
-        monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
-        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-        litellm.in_memory_llm_clients_cache.flush_cache()
-        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
-        yield TestClient(app)
-
-    @pytest.mark.parametrize(
-        "method, body",
-        [
-            ("GET", None),
-            ("POST", {"state": "The sky is blue."}),
-            ("PUT", {"state": "The sky is blue."}),
-            ("DELETE", None),
-            ("PATCH", {"state": "The sky is blue."}),
-        ],
-    )
-    def test_forwards_every_method_and_body_upstream(
-        self, client: TestClient, method: str, body: dict[str, str] | None
-    ) -> None:
-        with respx.mock(assert_all_called=True) as upstream:
-            route = upstream.request(method, "https://openrouter.example/base/alpha/decisions").mock(
-                return_value=httpx.Response(200, json={"id": "upstream_123"})
-            )
-            response = client.request(method, "/openrouter/alpha/decisions", json=body)
-
-            assert (response.status_code, response.json()) == (200, {"id": "upstream_123"})
-            sent: Final = route.calls.last.request
-            assert sent.headers["authorization"] == "Bearer openrouter-test-key"
-            assert json.loads(sent.content or b"{}") == (body or {})
-
-    @pytest.mark.asyncio
-    async def test_forwards_target_auth_provider_and_query(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-test-key")
-        monkeypatch.setenv("OPENROUTER_API_BASE", "https://openrouter.example/base")
-
-        async def fake_upstream(request, *_args):
-            target: Final = create_route.call_args.kwargs["target"]
-            upstream_url: Final = httpx.URL(target).copy_merge_params(request.query_params)
-            return {"upstream_query": parse_qs(upstream_url.query.decode())}
-
-        endpoint_func = AsyncMock(side_effect=fake_upstream)
-        create_route = Mock(return_value=endpoint_func)
-        monkeypatch.setattr(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            create_route,
-        )
-
-        request = self._request({"state": "The sky is blue."}, {"trace": "yes"})
-        result = await openrouter_proxy_route(
-            endpoint="alpha/decisions",
-            request=request,
-            fastapi_response=MagicMock(spec=Response),
-            user_api_key_dict=UserAPIKeyAuth(api_key="virtual-key"),
-        )
-
-        assert result == {"upstream_query": {"trace": ["yes"]}}
-        endpoint_func.assert_awaited_once()
-        create_route.assert_called_once_with(
-            endpoint="alpha/decisions",
-            target="https://openrouter.example/base/alpha/decisions",
-            custom_headers={
-                "Authorization": "Bearer openrouter-test-key",
-                "Content-Type": "application/json",
-            },
-            custom_llm_provider="openrouter",
-            is_streaming_request=False,
-        )
-
-    @pytest.mark.asyncio
-    async def test_uses_default_target_when_base_is_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-test-key")
-        monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
-
-        endpoint_func = AsyncMock(return_value={"ok": True})
-        create_route = Mock(return_value=endpoint_func)
-        monkeypatch.setattr(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            create_route,
-        )
-
-        await openrouter_proxy_route(
-            endpoint="alpha/decisions",
-            request=self._request({"state": "The sky is blue."}),
-            fastapi_response=MagicMock(spec=Response),
-            user_api_key_dict=UserAPIKeyAuth(api_key="virtual-key"),
-        )
-
-        assert create_route.call_args.kwargs["target"] == "https://openrouter.ai/api/alpha/decisions"
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("endpoint", ["alpha/decisions", "v1/chat/completions"])
-    @pytest.mark.parametrize(
-        "base_env, expected_root",
-        [
-            (None, "https://openrouter.ai/api"),
-            ("https://openrouter.ai/api/v1", "https://openrouter.ai/api"),
-            ("https://openrouter.example/base", "https://openrouter.example/base"),
-            ("https://openrouter.example/base/v1/", "https://openrouter.example/base"),
-        ],
-    )
-    async def test_derives_api_root_from_configured_base(
-        self, monkeypatch: pytest.MonkeyPatch, base_env: str | None, expected_root: str, endpoint: str
-    ) -> None:
-        monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-test-key")
-        if base_env is None:
-            monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
-        else:
-            monkeypatch.setenv("OPENROUTER_API_BASE", base_env)
-
-        endpoint_func = AsyncMock(return_value={"ok": True})
-        create_route = Mock(return_value=endpoint_func)
-        monkeypatch.setattr(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            create_route,
-        )
-
-        await openrouter_proxy_route(
-            endpoint=endpoint,
-            request=self._request({"state": "The sky is blue."}),
-            fastapi_response=MagicMock(spec=Response),
-            user_api_key_dict=UserAPIKeyAuth(api_key="virtual-key"),
-        )
-
-        assert create_route.call_args.kwargs["target"] == f"{expected_root}/{endpoint}"

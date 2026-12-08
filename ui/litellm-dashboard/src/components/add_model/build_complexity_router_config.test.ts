@@ -1,4 +1,3 @@
-import { describe, expect, it } from "vitest";
 import {
   buildComplexityRouterConfig,
   getPlanModeTierError,
@@ -25,11 +24,6 @@ const tiers = {
 
 const baseParams: BuildComplexityRouterConfigParams = {
   tiers,
-  defaultModel: undefined,
-  planModeMinTier: undefined,
-  classificationExamples: undefined,
-  heuristicFirstMaxTier: undefined,
-  classificationMode: undefined,
   tierLabels: undefined,
   classifierType: "heuristic",
   classifierLlmConfig: undefined,
@@ -54,97 +48,65 @@ const baseParams: BuildComplexityRouterConfigParams = {
 };
 
 describe("buildComplexityRouterConfig", () => {
-  it("accepts built-in JEV defaults without an LLM classifier model", () => {
-    expect(getClassifierModelError({ classifier_type: "jev" })).toBeNull();
-  });
-
-  it.each([
-    { model: "" },
-    { model: "   " },
-    { timeout_ms: 0 },
-    { timeout_ms: 1.5 },
-    { timeout_ms: Number.NaN },
-    { circuit_breaker_cooldown_seconds: -1 },
-    { circuit_breaker_cooldown_seconds: Number.POSITIVE_INFINITY },
-  ])("rejects invalid JEV settings before saving or testing: %j", (patch) => {
-    expect(
-      getClassifierModelError({
-        classifier_type: "jev",
-        jev_classifier_config: { model: "jev-latest", timeout_ms: 3000, ...patch },
-      }),
-    ).toBe("Enter a JEV model, a positive whole-number timeout and a positive cooldown");
-  });
-
-  it.each([false, true])("serializes JEV with shared context and no LLM config, custom tiers: %s", (custom) => {
-    const params: BuildComplexityRouterConfigParams = {
-      ...baseParams,
-      classifierType: "jev",
-      jevClassifierConfig: {
-        model: "jev-test",
-        timeout_ms: 4500,
-        instructions: "  Choose the configured tier  ",
-        circuit_breaker_enabled: false,
-        circuit_breaker_cooldown_seconds: 12.5,
-      },
-      classifierLlmConfig: { model: "stale", timeout_ms: 30 },
-      classificationPrompt: "stale prompt",
-      classificationExamples: "stale examples",
-      classifierContextWindowSize: 4,
-      classifierContextBudgetChars: 2000,
-      classifierContextPerTurnChars: 450,
-      classifierContextIncludeAssistantTurns: true,
-      classifierFallback: "default_model",
-      ...(custom && {
-        customTierSet: {
-          tiers: [
-            { id: "quick", name: "QUICK", definition: "Short answers", models: ["fast"] },
-            { id: "review", name: "REVIEW", definition: "Deep review", models: ["strong"] },
-          ],
-          fallback_tier_id: "quick",
-        },
-      }),
+  it("forwards preset references and explicit overrides without materializing absent text on create", () => {
+    const settings = {
+      efficient_profile_preset: "efficient-v1",
+      capable_profile_preset: "capable-v1",
+      harness_preset: "runtime-v1",
+      efficient_profile: "Explicit efficient override",
+      capable_profile: "Explicit capable override",
+      harness: "Explicit harness override",
+      max_quality_gap: 0.05,
     };
-    const config = buildComplexityRouterConfig(params);
-    expect(config.classifier_type).toBe("jev");
-    const expectedJevConfig = {
-      model: "jev-test",
-      timeout_ms: 4500,
-      instructions: "Choose the configured tier",
-      circuit_breaker_enabled: false,
-      circuit_breaker_cooldown_seconds: 12.5,
-    };
-    expect(config.jev_classifier_config).toEqual(expectedJevConfig);
-    expect(config.classifier_context_window_size).toBe(4);
-    expect(config.classifier_context_budget_chars).toBe(2000);
-    expect(config.classifier_context_per_turn_chars).toBe(450);
-    expect(config.classifier_context_include_assistant_turns).toBe(true);
-    expect(config).not.toHaveProperty("classifier_llm_config");
-    expect(config).not.toHaveProperty("classification_prompt");
-    expect(config).not.toHaveProperty("classification_examples");
-    if (custom) {
-      expect(config.tiers).toEqual({ QUICK: ["fast"], REVIEW: ["strong"] });
-      expect(config.fallback_tier).toBe("QUICK");
-    } else {
-      expect(config.classifier_fallback).toBe("default_model");
-      expect(config.tiers).toEqual(tiers);
-    }
+    const config = buildComplexityRouterConfig({ ...baseParams, classifierType: "llm_v2", llmV2Config: settings });
+    expect(config.llm_v2_config).toEqual(settings);
+    const { efficient_profile: _efficient, capable_profile: _capable, harness: _harness, ...refs } = settings;
+    const refConfig = buildComplexityRouterConfig({ ...baseParams, classifierType: "llm_v2", llmV2Config: refs });
+    expect(JSON.parse(JSON.stringify(refConfig)).llm_v2_config).toEqual(refs);
   });
 
-  it("omits blank JEV instructions and ignores stale JEV settings when saving LLM", () => {
-    const jev = buildComplexityRouterConfig({
+  it.each(["capability", "llm_v2", "heuristic"] as const)(
+    "disables the removed overrides only for forecast creates: %s",
+    (classifierType) => {
+      const forecast = classifierType !== "heuristic";
+      const params = {
+        ...baseParams,
+        classifierType,
+        adaptive: true,
+        enableContextWindowEscalation: true,
+        contextWindowEscalationBuffer: 0.9,
+      };
+      const config = buildComplexityRouterConfig(params);
+      expect(config.adaptive).toBe(!forecast);
+      expect(config.enable_context_window_escalation).toBe(!forecast);
+      expect(config.escalation_keywords).toEqual(forecast ? [] : ["LITELLM ESCALATE"]);
+      for (const key of [
+        "adaptive_weights",
+        "adaptive_eligible",
+        "tier_distance_penalty",
+        "context_window_escalation_buffer",
+      ]) {
+        expect(Object.hasOwn(config, key)).toBe(!forecast);
+      }
+      if (forecast) {
+        const untouched = buildComplexityRouterConfig({ ...baseParams, classifierType });
+        expect(untouched.enable_context_window_escalation).toBe(false);
+        expect(untouched.escalation_keywords).toEqual([]);
+      }
+    },
+  );
+
+  it("carries Fast and reasoning overrides independently into a new router payload", () => {
+    const params = { speed: "fast", reasoning_effort: "high", max_tokens: 1024 };
+    const config = buildComplexityRouterConfig({
       ...baseParams,
-      classifierType: "jev",
-      jevClassifierConfig: { model: "jev-latest", timeout_ms: 3000, instructions: "  " },
+      tiers: { ...tiers, COMPLEX: ["primary"], REASONING: ["secondary"] },
+      tierModelParams: { COMPLEX: { primary: params }, REASONING: { secondary: { speed: "fast" } } },
     });
-    expect(jev.jev_classifier_config).toEqual({ model: "jev-latest", timeout_ms: 3000 });
-    const llmParams: BuildComplexityRouterConfigParams = {
-      ...baseParams,
-      classifierType: "llm",
-      classifierLlmConfig: { model: "judge", timeout_ms: 1000 },
-      jevClassifierConfig: jev.jev_classifier_config,
-    };
-    const llm = buildComplexityRouterConfig(llmParams);
-    expect(llm).not.toHaveProperty("jev_classifier_config");
+    expect(config.tier_model_configs).toEqual({
+      COMPLEX: [{ model_name: "primary", litellm_params: params }],
+      REASONING: [{ model_name: "secondary", litellm_params: { speed: "fast" } }],
+    });
   });
 
   it("emits tiers, classifier_type, and escalation_keywords when nothing else is configured", () => {
@@ -834,13 +796,13 @@ describe("buildComplexityRouterConfig scorer knobs", () => {
     "%s with fallback %s only emits custom dimensions when its scorer decides",
     (classifierType, classifierFallback, emits) => {
       const dimension = { name: "d", weight: 0.4, keywords: ["orbitmesh"] };
-      const uncheckedParams: unknown = {
+      const params = {
         ...baseParams,
         classifierType,
         classifierFallback,
         customDimensions: [{ id: "row", ...dimension }],
       };
-      const payload = buildComplexityRouterConfig(uncheckedParams as BuildComplexityRouterConfigParams);
+      const payload = buildComplexityRouterConfig(params);
       if (emits) expect(payload.custom_dimensions).toEqual([dimension]);
       else expect(payload).not.toHaveProperty("custom_dimensions");
     },

@@ -8,6 +8,7 @@ from litellm.llms.anthropic.experimental_pass_through.messages.transformation im
 from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
+from litellm.types.utils import LlmProviders
 
 DEFAULT_ANTHROPIC_API_VERSION: Final = "2023-06-01"
 
@@ -56,6 +57,8 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
         merged: Final = self._update_headers_with_anthropic_beta(
             headers=normalized,
             optional_params=optional_params,
+            messages=messages,
+            beta_map_provider=LlmProviders.OPENAI_LIKE.value,
         )
         return merged, api_base
 

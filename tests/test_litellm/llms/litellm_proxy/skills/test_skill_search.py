@@ -305,6 +305,29 @@ class TestSearchSkills:
         assert metadata["user_api_key_user_id"] == "user-1"
 
     @pytest.mark.asyncio
+    async def test_cli_session_embedding_spend_is_attributed_to_the_per_user_alias_not_the_login_token(self) -> None:
+        router = _embedding_router()
+        session = UserAPIKeyAuth(
+            api_key="cli-session-Qm7xJ2kP9sLw4vT1nR8yAa",
+            user_id="alice",
+            key_alias="cli-session-alice",
+            is_session_token=True,
+        )
+        await search_skills(
+            "language translation",
+            SKILLS,
+            1,
+            router=router,
+            embedding_model="text-embedding-3-small",
+            index=SkillSearchIndex(),
+            user_api_key_dict=session,
+            proxy_logging_obj=_pass_through_key_limits(),
+        )
+        metadata = router.aembedding.await_args.kwargs["metadata"]
+        assert metadata["user_api_key"] == "cli-session-alice"
+        assert metadata["user_api_key_hash"] == "cli-session-alice"
+
+    @pytest.mark.asyncio
     async def test_key_limits_are_checked_against_the_real_embedding_call_before_it_runs(self) -> None:
         router = _embedding_router()
         key_limits = _pass_through_key_limits()
@@ -420,7 +443,7 @@ class TestHandleSkillSearchMCP:
         result = await handle_skill_search(
             query="language translation", top_k=10_000, user_api_key_dict=UserAPIKeyAuth(user_id="u")
         )
-        assert result.isError is False
+        assert result.is_error is False
         assert len(json.loads(result.content[0].text)) == MAX_SKILL_SEARCH_TOP_K
 
     @pytest.mark.asyncio
@@ -432,5 +455,5 @@ class TestHandleSkillSearchMCP:
         result = await handle_skill_search(
             query="language translation", top_k=0, user_api_key_dict=UserAPIKeyAuth(user_id="u")
         )
-        assert result.isError is False
+        assert result.is_error is False
         assert len(json.loads(result.content[0].text)) == 1

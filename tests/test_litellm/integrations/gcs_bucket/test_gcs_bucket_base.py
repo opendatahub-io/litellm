@@ -92,6 +92,24 @@ class TestGCSBucketBase:
             )
 
     @pytest.mark.asyncio
+    async def test_gcs_logging_config_ignores_request_time_bucket_and_credentials(self, monkeypatch):
+        monkeypatch.setenv("GCS_PATH_SERVICE_ACCOUNT", "/admin/sa.json")
+        handler = GCSBucketBase(bucket_name="admin-bucket")
+
+        with patch.object(handler, "get_or_create_vertex_instance", new_callable=AsyncMock) as mock_vertex:
+            config = await handler.get_gcs_logging_config(
+                {
+                    "standard_callback_dynamic_params": {
+                        "gcs_bucket_name": "caller-bucket",
+                        "gcs_path_service_account": "/caller/sa.json",
+                    }
+                }
+            )
+
+        assert (config["bucket_name"], config["path_service_account"]) == ("admin-bucket", "/admin/sa.json")
+        mock_vertex.assert_awaited_once_with(credentials="/admin/sa.json")
+
+    @pytest.mark.asyncio
     async def test_log_json_data_on_gcs_url_encodes_object_name(self):
         handler = GCSBucketBase(bucket_name="test-bucket")
         handler.async_httpx_client = AsyncMock()
@@ -132,6 +150,13 @@ class TestGCSBucketBase:
 
 class TestGCSBucketLoggerBucketName:
     @pytest.mark.asyncio
+    async def test_constructor_rejects_non_premium_user(self, monkeypatch):
+        monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+
+        with pytest.raises(ValueError, match="GCS Bucket logging is a premium feature"):
+            GCSBucketLogger(bucket_name="config-bucket")
+
+    @pytest.mark.asyncio
     async def test_the_bucket_name_it_is_constructed_with_survives(self, monkeypatch):
         """Reading config.yaml out of a GCS bucket asks for that bucket, not the logging one (LIT-6982)."""
         monkeypatch.setenv("GCS_BUCKET_NAME", "logging-bucket")
@@ -145,3 +170,11 @@ class TestGCSBucketLoggerBucketName:
         monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
 
         assert GCSBucketLogger().BUCKET_NAME == "logging-bucket"
+
+    @pytest.mark.asyncio
+    async def test_async_logging_rejects_non_premium_user(self, monkeypatch):
+        monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+        logger = object.__new__(GCSBucketLogger)
+
+        with pytest.raises(ValueError, match="GCS Bucket logging is a premium feature"):
+            await logger.async_log_success_event({}, None, None, None)

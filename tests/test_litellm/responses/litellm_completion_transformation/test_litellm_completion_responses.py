@@ -3,6 +3,7 @@ from copy import deepcopy
 from typing import Final, Literal
 
 import pytest
+from openai.types.responses import ResponseFunctionToolCall
 from openai.types.responses.response_function_web_search import (
     ActionFind,
     ActionOpenPage,
@@ -1248,6 +1249,45 @@ class TestFunctionCallTransformation:
         assert "tool_choice" not in result
         assert "tools" not in result
 
+    def test_parallel_tool_calls_dropped_when_no_chat_tools_remain(self) -> None:
+        transform: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request
+        codex_tool_search: Final = {
+            "type": "tool_search",
+            "execution": "client",
+            "description": "Searches over deferred tool metadata with BM25.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+        }
+        function_tool: Final = {
+            "type": "function",
+            "name": "get_goal",
+            "description": "Returns the current goal.",
+            "parameters": {"type": "object", "properties": {}},
+            "strict": True,
+        }
+
+        empty_tools_result: Final = transform(
+            model="azure/gpt-5.4-mini",
+            input="Reply with just the word pong.",
+            responses_api_request={"tools": [], "parallel_tool_calls": True},
+            custom_llm_provider="azure",
+        )
+        hosted_only_result: Final = transform(
+            model="azure/gpt-5.4-mini",
+            input="Reply with just the word pong.",
+            responses_api_request={"tools": [codex_tool_search], "parallel_tool_calls": True},
+            custom_llm_provider="azure",
+        )
+        function_tools_result: Final = transform(
+            model="azure/gpt-5.4-mini",
+            input="Reply with just the word pong.",
+            responses_api_request={"tools": [function_tool], "parallel_tool_calls": True},
+            custom_llm_provider="azure",
+        )
+
+        assert "parallel_tool_calls" not in empty_tools_result
+        assert "parallel_tool_calls" not in hosted_only_result
+        assert function_tools_result["parallel_tool_calls"] is True
+
     def test_function_call_without_call_id_fallback_to_id(self):
         """Test that function_call items can use 'id' field when 'call_id' is missing"""
         function_call_item = {
@@ -1659,6 +1699,82 @@ class TestToolTransformation:
         assert len(result_tools) == 0
         assert web_search_options is None
 
+    def test_transform_codex_tools_drops_hosted_tool_search(self) -> None:
+        codex_tools: Final = [
+            {
+                "type": "function",
+                "name": "exec_command",
+                "description": "Runs a command in a PTY.",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]},
+                "strict": True,
+            },
+            {
+                "type": "function",
+                "name": "write_stdin",
+                "description": "Writes characters to an existing session's stdin.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"session_id": {"type": "number"}, "chars": {"type": "string"}},
+                    "required": ["session_id", "chars"],
+                },
+                "strict": True,
+            },
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "The `apply_patch` tool can be used to edit files.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": 'start: begin_patch hunk+ end_patch\nbegin_patch: "*** Begin Patch" LF\n',
+                },
+            },
+            {
+                "type": "tool_search",
+                "execution": "client",
+                "description": (
+                    "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools "
+                    "for the next model call.\n\nYou have access to tools from the following sources:\n"
+                    "- Multi-agent tools: Spawn and manage sub-agents.\nSome of the tools may not have been provided "
+                    "to you upfront, and you should use this tool (`tool_search`) to search for the required tools. "
+                    "For MCP tool discovery, always use `tool_search` instead of `list_mcp_resources` or "
+                    "`list_mcp_resource_templates`."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "number", "description": "Maximum number of tools to return. Defaults to 8."},
+                        "query": {"type": "string", "description": "Search query for deferred tools."},
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+            {"type": "web_search", "external_web_access": False, "search_content_types": ["text", "image"]},
+        ]
+        function_and_custom_count: Final = sum(1 for tool in codex_tools if tool["type"] in ("function", "custom"))
+
+        (
+            result_tools,
+            web_search_options,
+        ) = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(tools=codex_tools)
+
+        assert not any(tool.get("type") == "tool_search" for tool in result_tools)
+        assert all(tool.get("type") == "function" for tool in result_tools)
+        assert len(result_tools) == function_and_custom_count
+        assert web_search_options is not None
+
+    def test_transform_local_shell_tools_dropped(self) -> None:
+        (
+            result_tools,
+            web_search_options,
+        ) = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(
+            tools=[{"type": "local_shell"}]
+        )
+
+        assert result_tools == []
+        assert web_search_options is None
+
     def test_transform_custom_tools_to_function_tools(self):
         """Test that custom (freeform/grammar) tools are converted to function tools"""
         custom_tool = {
@@ -1900,6 +2016,38 @@ class TestToolTransformation:
         assert "defer_loading" not in result_tool
         assert "allowed_callers" not in result_tool
         assert "input_examples" not in result_tool
+        assert "eager_input_streaming" not in result_tool
+
+    @pytest.mark.parametrize("eager_input_streaming", [True, False])
+    def test_transform_function_tools_forwards_eager_input_streaming(self, eager_input_streaming: bool) -> None:
+        function_tool: Final = {
+            "type": "function",
+            "name": "write_file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            "eager_input_streaming": eager_input_streaming,
+        }
+
+        result_tools, _ = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(
+            tools=[function_tool]
+        )
+
+        assert result_tools[0]["eager_input_streaming"] is eager_input_streaming
+
+    @pytest.mark.parametrize("eager_input_streaming", [True, False])
+    def test_chat_completion_tools_to_responses_tools_keeps_eager_input_streaming(
+        self, eager_input_streaming: bool
+    ) -> None:
+        chat_tool: Final = {
+            "type": "function",
+            "function": {"name": "write_file", "parameters": {"type": "object"}},
+            "eager_input_streaming": eager_input_streaming,
+        }
+
+        result_tools: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_tool_params_to_responses_api_tools(
+            [chat_tool]
+        )
+
+        assert result_tools[0]["eager_input_streaming"] is eager_input_streaming
 
     def test_transform_code_execution_tools(self):
         """Test that code_execution tools are passed through as-is"""
@@ -2506,6 +2654,7 @@ class TestToolTransformation:
             "tools": [
                 "ignored",
                 {"type": "namespace", "name": "ignored"},
+                {"type": "web_search", "name": "ignored"},
                 {
                     "type": "function",
                     "name": "spawn_agent",
@@ -2526,6 +2675,210 @@ class TestToolTransformation:
             "properties": {"task_name": {"type": "string"}},
             "type": "object",
         }
+
+    def test_transform_nested_namespace_custom_tool_becomes_a_content_function_under_its_short_name(self):
+        namespace_tool = {
+            "type": "namespace",
+            "name": "functions",
+            "description": "Codex shell tools.",
+            "tools": [
+                {
+                    "type": "custom",
+                    "name": "exec",
+                    "description": "Runs a shell command.",
+                    "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
+                },
+            ],
+        }
+
+        result_tools, _ = (
+            LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(
+                tools=[namespace_tool]
+            )
+        )
+
+        assert len(result_tools) == 1
+        function = result_tools[0]["function"]
+        assert function["name"] == "exec"
+        assert function["description"].startswith("Codex shell tools.")
+        assert "Runs a shell command." in function["description"]
+        assert "start: /.+/" in function["description"]
+        assert function["parameters"]["required"] == ["content"]
+        assert function["parameters"]["properties"]["content"]["type"] == "string"
+
+    @pytest.mark.parametrize(
+        "model, custom_llm_provider",
+        [
+            ("bedrock/converse/global.anthropic.claude-sonnet-5", "bedrock_converse"),
+            ("anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock"),
+            ("claude-sonnet-5", "vertex_ai"),
+            ("gemini-3.1-pro-preview", "vertex_ai"),
+            ("moonshotai.kimi-k2-thinking", "bedrock_mantle"),
+        ],
+    )
+    def test_reasoning_summary_still_yields_a_string_reasoning_effort(self, model, custom_llm_provider):
+        """
+        A Responses request carrying ``reasoning.summary`` must still reach a chat provider as a
+        plain ``reasoning_effort`` string. ``summary`` is Responses-only, and forwarding the whole
+        object turns reasoning off: Bedrock Converse and Vertex silently discard a non-string
+        ``reasoning_effort``, and Bedrock Mantle rejects the request outright.
+        """
+        responses_api_request = {"reasoning": {"effort": "medium", "summary": "auto"}}
+
+        result = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input="hi",
+            responses_api_request=responses_api_request,
+            custom_llm_provider=custom_llm_provider,
+        )
+
+        assert result["reasoning_effort"] == "medium"
+
+    @pytest.mark.parametrize(
+        "model, custom_llm_provider",
+        [
+            ("gpt-5.4-pro", "azure_ai"),
+            ("gpt-5", "openai"),
+            ("gpt-5.1", "openai"),
+            ("gpt-5", "azure"),
+        ],
+    )
+    def test_bridged_model_carries_the_summary_as_an_alias(self, model, custom_llm_provider):
+        """
+        ``summary`` reaches a bridged model through the ``reasoning_summary`` alias, never smuggled
+        inside ``reasoning_effort``. ``litellm.completion`` reads that alias back with
+        ``peek_reasoning_summary_aliases`` and reassembles ``{effort, summary}``, so the far end
+        gets the same object it always did while no chat provider ever sees a non-string effort.
+        """
+        result = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input="hi",
+            responses_api_request={"reasoning": {"effort": "medium", "summary": "auto"}},
+            custom_llm_provider=custom_llm_provider,
+        )
+
+        assert result["reasoning_effort"] == "medium"
+        assert result["reasoning_summary"] == "auto"
+
+    @pytest.mark.parametrize(
+        "model, custom_llm_provider",
+        [
+            ("gpt-5", "openai"),
+            ("gpt-5.1", "openai"),
+            ("gpt-5", "azure"),
+        ],
+    )
+    def test_gpt_5_summary_survives_the_bridge_it_claims_to_take(self, model, custom_llm_provider):
+        """
+        Regression for the probe disagreeing with the real decision. The transform asked
+        ``responses_api_bridge_check`` with ``reasoning_summary`` taken straight off the Responses
+        object, but ``litellm.completion`` reads it from ``optional_params`` via
+        ``peek_reasoning_summary_aliases``, which the bridged request never populated. So these
+        models answered "bridging" to the probe and "not bridging" for real, and the object landed
+        on Chat Completions, which only takes a string. Emitting the alias makes the two agree.
+        """
+        from litellm.main import responses_api_bridge_check
+        from litellm.utils import get_optional_params, peek_reasoning_summary_aliases
+
+        result = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input="hi",
+            responses_api_request={"reasoning": {"effort": "medium", "summary": "auto"}},
+            custom_llm_provider=custom_llm_provider,
+        )
+        optional_params = get_optional_params(
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            reasoning_effort=result["reasoning_effort"],
+            reasoning_summary=result["reasoning_summary"],
+        )
+        model_info, _ = responses_api_bridge_check(
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            reasoning_effort=result["reasoning_effort"],
+            reasoning_summary=peek_reasoning_summary_aliases(optional_params),
+        )
+
+        assert model_info.get("mode") == "responses"
+
+    def test_a_failing_bridge_probe_falls_back_to_the_string_effort(self, monkeypatch):
+        """
+        The probe is a capability question, so a model-info lookup blowing up must not fail the
+        request. It degrades to the chat-safe form: a string effort and no alias.
+        """
+        import litellm.main
+
+        def _boom(**_kwargs):
+            raise RuntimeError("model info unavailable")
+
+        monkeypatch.setattr(litellm.main, "responses_api_bridge_check", _boom)
+
+        result = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="gpt-5.4-pro",
+            input="hi",
+            responses_api_request={"reasoning": {"effort": "medium", "summary": "auto"}},
+            custom_llm_provider="azure_ai",
+        )
+
+        assert result["reasoning_effort"] == "medium"
+        assert "reasoning_summary" not in result
+
+    @pytest.mark.parametrize(
+        "reasoning, expected",
+        [
+            ({"effort": "high"}, "high"),
+            ("low", "low"),
+            ({"summary": "auto"}, None),
+            ({}, None),
+            (None, None),
+        ],
+    )
+    def test_reasoning_param_shapes_map_to_reasoning_effort(self, reasoning, expected):
+        """
+        An object without ``effort`` carries nothing Chat Completions can use, so no
+        ``reasoning_effort`` is sent at all (the bridge drops None-valued params).
+        """
+        result = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="anthropic.claude-sonnet-4-5-20250929-v1:0",
+            input="hi",
+            responses_api_request={"reasoning": reasoning},
+            custom_llm_provider="bedrock",
+        )
+
+        assert result.get("reasoning_effort") == expected
+        assert ("reasoning_effort" in result) is (expected is not None)
+
+    @pytest.mark.parametrize(
+        "model, expected_thinking",
+        [
+            ("global.anthropic.claude-sonnet-5", {"type": "adaptive"}),
+            (
+                "anthropic.claude-sonnet-4-5-20250929-v1:0",
+                {"type": "enabled", "budget_tokens": 2048},
+            ),
+        ],
+    )
+    def test_reasoning_summary_still_enables_thinking_on_bedrock(self, model, expected_thinking):
+        """
+        End to end through Bedrock Converse's own param mapping: the effort a Responses request asks
+        for must survive into ``thinking``, whether the model takes an adaptive effort or a legacy
+        token budget. Forwarding the object instead leaves ``thinking`` unset and the model never
+        reasons, which is the failure this guards.
+        """
+        from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+        bridged = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input="hi",
+            responses_api_request={"reasoning": {"effort": "medium", "summary": "auto"}},
+            custom_llm_provider="bedrock",
+        )
+
+        mapped = AmazonConverseConfig().map_openai_params(
+            {"reasoning_effort": bridged["reasoning_effort"]}, {}, model, True
+        )
+
+        assert expected_thinking.items() <= mapped["thinking"].items()
 
     def test_bedrock_anthropic_responses_tools_yield_only_function_toolspec(self):
         """
@@ -2615,6 +2968,7 @@ class TestUsageTransformation:
         assert response_usage.input_tokens_details is not None
         assert response_usage.input_tokens_details.cached_tokens == 5
         assert response_usage.input_tokens_details.text_tokens == 8
+        assert "cache_write_tokens" not in response_usage.input_tokens_details.model_dump()
 
     def test_transform_usage_with_cached_tokens_gemini(self):
         """Test that cached_tokens from Gemini are properly transformed to input_tokens_details"""
@@ -2677,6 +3031,40 @@ class TestUsageTransformation:
         assert response_usage.input_tokens_details is not None
         assert response_usage.input_tokens_details.cached_tokens == 100
         assert getattr(response_usage.input_tokens_details, "cache_write_tokens", None) == 800
+        assert response_usage.input_tokens_details.model_dump()["cache_write_tokens"] == 800
+
+    def test_transform_usage_preserves_input_modality_tokens(self):
+        """Regression: the bridge dropped image and video input tokens.
+
+        Vertex reports prompt tokens split by modality, so a Live session that sends
+        camera frames arrives with image_tokens set. InputTokensDetails declared only
+        audio/cached/text, so those tokens were folded into text and lost their
+        attribution, and any per-modality rate could never apply to them.
+        """
+        usage = Usage(
+            prompt_tokens=300,
+            completion_tokens=10,
+            total_tokens=310,
+            prompt_tokens_details=PromptTokensDetailsWrapper(
+                text_tokens=20, audio_tokens=80, image_tokens=150, video_tokens=50, cached_tokens=0
+            ),
+            completion_tokens_details=CompletionTokensDetailsWrapper(text_tokens=10),
+        )
+
+        response_usage = LiteLLMCompletionResponsesConfig._transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=usage
+        )
+        details = response_usage.input_tokens_details
+        assert details is not None
+        assert getattr(details, "image_tokens", None) == 150
+        assert getattr(details, "video_tokens", None) == 50
+        assert getattr(details, "audio_tokens", None) == 80
+
+        from litellm.responses.utils import ResponseAPILoggingUtils
+
+        back = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(response_usage.model_dump())
+        assert back.prompt_tokens_details.image_tokens == 150
+        assert back.prompt_tokens_details.video_tokens == 50
 
     def test_transform_usage_with_reasoning_tokens_gemini(self):
         """Test that reasoning_tokens from Gemini are properly transformed to output_tokens_details"""
@@ -3612,6 +4000,143 @@ class TestEnsureOutputItemContentPartAdded:
         assert added.item.name == "spawn_agent"
         assert added.item.namespace == "collaboration"
 
+    def test_streaming_nested_custom_tool_call_comes_back_as_custom_tool_call(self):
+        from litellm.responses.litellm_completion_transformation.custom_tools import extract_custom_tool_names
+
+        iterator = self._make_iterator()
+        iterator.responses_api_request = {
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "tools": [
+                        {
+                            "type": "custom",
+                            "name": "exec",
+                            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
+                        }
+                    ],
+                }
+            ]
+        }
+        iterator._custom_tool_names = extract_custom_tool_names(iterator.responses_api_request.get("tools"))
+        iterator._namespace_tool_names = LiteLLMCompletionResponsesConfig.namespace_tool_name_map(
+            iterator.responses_api_request.get("tools")
+        )
+
+        iterator._queue_tool_call_delta_events(
+            [{"index": 0, "id": "call_exec", "function": {"name": "exec", "arguments": '{"content":"ls"}'}}]
+        )
+        iterator._queue_final_tool_call_done_events(
+            ModelResponse(
+                id="chatcmpl-exec",
+                created=1,
+                model="us.openai.gpt-5.6",
+                object="chat.completion",
+                choices=[
+                    Choices(
+                        finish_reason="tool_calls",
+                        index=0,
+                        message=Message(
+                            content=None,
+                            role="assistant",
+                            tool_calls=[
+                                ChatCompletionMessageToolCall(
+                                    id="call_exec",
+                                    type="function",
+                                    function=Function(name="exec", arguments='{"content":"ls"}'),
+                                )
+                            ],
+                        ),
+                    )
+                ],
+            )
+        )
+
+        added = iterator._pending_tool_events[0]
+        assert added.item.type == "custom_tool_call"
+        assert added.item.name == "exec"
+        done = iterator._pending_tool_events[-1]
+        assert done.item.type == "custom_tool_call"
+        assert done.item.input == "ls"
+
+    def test_streaming_namespaced_function_sharing_a_nested_custom_short_name_stays_a_function_call(self):
+        from litellm.responses.litellm_completion_transformation.custom_tools import extract_custom_tool_names
+
+        iterator = self._make_iterator()
+        iterator.responses_api_request = {
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "alpha",
+                    "tools": [
+                        {
+                            "type": "custom",
+                            "name": "run",
+                            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
+                        }
+                    ],
+                },
+                {
+                    "type": "namespace",
+                    "name": "beta",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "run",
+                            "parameters": {"type": "object", "properties": {"job_id": {"type": "string"}}},
+                        }
+                    ],
+                },
+            ]
+        }
+        iterator._custom_tool_names = extract_custom_tool_names(iterator.responses_api_request.get("tools"))
+        iterator._namespace_tool_names = LiteLLMCompletionResponsesConfig.namespace_tool_name_map(
+            iterator.responses_api_request.get("tools")
+        )
+        function_call = {"id": "call_fn", "function": {"name": "beta__run", "arguments": '{"job_id":"42"}'}}
+        custom_call = {"id": "call_custom", "function": {"name": "run", "arguments": '{"content":"echo hi"}'}}
+
+        iterator._queue_tool_call_delta_events([{"index": 0, **function_call}, {"index": 1, **custom_call}])
+        iterator._queue_final_tool_call_done_events(
+            ModelResponse(
+                id="chatcmpl-run",
+                created=1,
+                model="us.openai.gpt-5.6",
+                object="chat.completion",
+                choices=[
+                    Choices(
+                        finish_reason="tool_calls",
+                        index=0,
+                        message=Message(
+                            content=None,
+                            role="assistant",
+                            tool_calls=[
+                                ChatCompletionMessageToolCall(
+                                    id=call["id"], type="function", function=Function(**call["function"])
+                                )
+                                for call in (function_call, custom_call)
+                            ],
+                        ),
+                    )
+                ],
+            )
+        )
+
+        items = [
+            event.item
+            for event in iterator._pending_tool_events
+            if event.type in ("response.output_item.added", "response.output_item.done")
+        ]
+        function_items = [item for item in items if item.call_id == "call_fn"]
+        custom_items = [item for item in items if item.call_id == "call_custom"]
+        assert len(function_items) == 2 and len(custom_items) == 2
+        assert all((item.type, item.name, item.namespace) == ("function_call", "run", "beta") for item in function_items)
+        assert function_items[-1].arguments == '{"job_id":"42"}'
+        assert all(item.type == "custom_tool_call" and item.name == "run" for item in custom_items)
+        assert all(getattr(item, "namespace", None) is None for item in custom_items)
+        assert custom_items[-1].input == "echo hi"
+
     def test_streaming_unqualified_namespace_tool_calls_restore_namespace(self):
         """A unique nested tool name without the namespace still maps back."""
         iterator = self._make_iterator()
@@ -3848,11 +4373,11 @@ class TestEnsureOutputItemContentPartAdded:
         namespace_map.assert_called_once_with(request["tools"])
 
 
-    def test_emit_response_completed_uses_stream_finish_reason(self):
+    def test_emit_terminal_event_uses_stream_finish_reason(self):
         """
-        When the assembled model response carries finish_reason="content_filter"
-        (snapshotted from the underlying stream before any pending events fire),
-        _emit_response_completed_event must produce status="incomplete".
+        The terminal stream event type must track the assembled response
+        status: finish_reason="content_filter" yields response.incomplete,
+        finish_reason="stop" yields response.completed.
         """
         from unittest.mock import Mock
 
@@ -3860,6 +4385,7 @@ class TestEnsureOutputItemContentPartAdded:
         from litellm.responses.litellm_completion_transformation.streaming_iterator import (
             LiteLLMCompletionStreamingIterator,
         )
+        from litellm.types.llms.openai import ResponsesAPIStreamEvents
 
         mock_stream_wrapper = Mock(spec=litellm.CustomStreamWrapper)
         mock_stream_wrapper.logging_obj = Mock()
@@ -3872,28 +4398,32 @@ class TestEnsureOutputItemContentPartAdded:
             custom_llm_provider="anthropic",
         )
 
-        litellm_model_response = ModelResponse(
-            id="chatcmpl-test",
-            created=1234567890,
-            model="anthropic/claude-sonnet-4-6",
-            object="chat.completion",
-            choices=[
-                Choices(
-                    finish_reason="content_filter",
-                    index=0,
-                    message=Message(content="", role="assistant"),
-                )
-            ],
-            usage=Usage(prompt_tokens=10, completion_tokens=1, total_tokens=11),
-        )
+        def _response(finish_reason: str) -> ModelResponse:
+            return ModelResponse(
+                id="chatcmpl-test",
+                created=1234567890,
+                model="anthropic/claude-sonnet-4-6",
+                object="chat.completion",
+                choices=[
+                    Choices(
+                        finish_reason=finish_reason,
+                        index=0,
+                        message=Message(content="", role="assistant"),
+                    )
+                ],
+                usage=Usage(prompt_tokens=10, completion_tokens=1, total_tokens=11),
+            )
 
-        completed_event = iterator._emit_response_completed_event(
-            litellm_model_response
-        )
+        incomplete_event = iterator._emit_terminal_response_event(_response("content_filter"))
+        assert incomplete_event is not None
+        assert incomplete_event.type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
+        assert incomplete_event.response.status == "incomplete"
+        assert incomplete_event.response.output[0].status == "incomplete"
 
+        completed_event = iterator._emit_terminal_response_event(_response("stop"))
         assert completed_event is not None
-        assert completed_event.response.status == "incomplete"
-        assert completed_event.response.output[0].status == "incomplete"
+        assert completed_event.type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+        assert completed_event.response.status == "completed"
 
     def test_reasoning_item_does_not_emit_content_part_added(self):
         """Reasoning items should not get a content_part.added event."""
@@ -4482,7 +5012,7 @@ class TestStreamingSnapshotItemIds:
         )
         assert streamed_event is not None
 
-        completed_event = iterator._emit_response_completed_event(
+        completed_event = iterator._emit_terminal_response_event(
             _bridged_chat_completion_response()
         )
 
@@ -4497,7 +5027,7 @@ class TestStreamingSnapshotItemIds:
             self._make_chunk("apple")
         )
 
-        completed_event = iterator._emit_response_completed_event(
+        completed_event = iterator._emit_terminal_response_event(
             _bridged_chat_completion_response()
         )
 
@@ -4554,7 +5084,7 @@ class TestStreamingSnapshotItemIds:
         )
         assert streamed_event is not None
 
-        completed_event = iterator._emit_response_completed_event(
+        completed_event = iterator._emit_terminal_response_event(
             self._reasoning_chat_completion_response()
         )
 
@@ -4562,3 +5092,270 @@ class TestStreamingSnapshotItemIds:
         reasoning_items = _bridged_output_items(completed_event.response, "reasoning")
         assert len(reasoning_items) == 1
         assert reasoning_items[0].id == streamed_event.item_id
+
+
+def test_transform_chat_completion_response_incomplete_details():
+    from litellm.types.llms.openai import IncompleteDetails
+
+    resp_length = ModelResponse(
+        id="resp-length",
+        choices=[Choices(index=0, finish_reason="length", message=Message(content="cutoff", role="assistant"))],
+        model="gpt-4o",
+    )
+    result_length = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={},
+        chat_completion_response=resp_length,
+    )
+    assert result_length.status == "incomplete"
+    assert result_length.incomplete_details is not None
+    assert result_length.incomplete_details.reason == "max_output_tokens"
+
+    resp_filter = ModelResponse(
+        id="resp-filter",
+        choices=[Choices(index=0, finish_reason="content_filter", message=Message(content=None, role="assistant"))],
+        model="gpt-4o",
+    )
+    result_filter = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={},
+        chat_completion_response=resp_filter,
+    )
+    assert result_filter.status == "incomplete"
+    assert result_filter.incomplete_details is not None
+    assert result_filter.incomplete_details.reason == "content_filter"
+
+    resp_refusal = ModelResponse(
+        id="resp-refusal",
+        choices=[Choices(index=0, finish_reason="refusal", message=Message(content=None, role="assistant"))],
+        model="gpt-4o",
+    )
+    result_refusal = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={},
+        chat_completion_response=resp_refusal,
+    )
+    assert result_refusal.status == "incomplete"
+    assert result_refusal.incomplete_details is not None
+    assert result_refusal.incomplete_details.reason == "content_filter"
+
+    existing_details = IncompleteDetails(reason="content_filter")
+    resp_existing = ModelResponse(
+        id="resp-existing",
+        choices=[Choices(index=0, finish_reason="length", message=Message(content="cutoff", role="assistant"))],
+        model="gpt-4o",
+    )
+    resp_existing.incomplete_details = existing_details
+    result_existing = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={},
+        chat_completion_response=resp_existing,
+    )
+    assert result_existing.status == "incomplete"
+    assert result_existing.incomplete_details == existing_details
+
+
+def test_transform_chat_completion_response_null_finish_reason_is_incomplete():
+    """
+    A choice with no finish signal (e.g. Gemini thinking consuming the whole
+    output budget, or a provider that never sent one) must not report
+    status "completed". Output at the requested cap reads as
+    max_output_tokens; below it, no reason can be claimed.
+    """
+    choice_at_cap = Choices.model_construct(
+        index=0,
+        finish_reason=None,
+        message=Message(content="", role="assistant"),
+    )
+    resp_at_cap = ModelResponse(
+        id="resp-null-cap",
+        choices=[choice_at_cap],
+        model="gemini-2.5-pro",
+        usage=Usage(prompt_tokens=10, completion_tokens=60, total_tokens=70),
+    )
+    result_at_cap = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={"max_output_tokens": 60},
+        chat_completion_response=resp_at_cap,
+    )
+    assert result_at_cap.status == "incomplete"
+    assert result_at_cap.incomplete_details is not None
+    assert result_at_cap.incomplete_details.reason == "max_output_tokens"
+
+    choice_under_cap = Choices.model_construct(
+        index=0,
+        finish_reason=None,
+        message=Message(content="", role="assistant"),
+    )
+    resp_under_cap = ModelResponse(
+        id="resp-null-under",
+        choices=[choice_under_cap],
+        model="gemini-2.5-pro",
+        usage=Usage(prompt_tokens=10, completion_tokens=30, total_tokens=40),
+    )
+    result_under_cap = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={"max_output_tokens": 60},
+        chat_completion_response=resp_under_cap,
+    )
+    assert result_under_cap.status == "incomplete"
+    assert result_under_cap.incomplete_details is None
+
+    resp_empty = ModelResponse(id="resp-empty", choices=[], model="gemini-2.5-pro")
+    result_empty = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={},
+        chat_completion_response=resp_empty,
+    )
+    assert result_empty.status == "incomplete"
+
+
+def test_transform_chat_completion_response_echoes_request_params():
+    """
+    A chat completion response never carries the caller's request fields, so
+    the bridged response echoes them from the request. Before this fix
+    temperature reported 0 and the rest reported None or empty defaults.
+    """
+    resp = ModelResponse(
+        id="resp-echo",
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content="hi", role="assistant"))],
+        model="gpt-4o",
+    )
+    result = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "max_output_tokens": 128,
+            "instructions": "be terse",
+            "metadata": {"trace": "abc"},
+            "user": "user-123",
+            "truncation": "disabled",
+            "store": True,
+            "parallel_tool_calls": True,
+        },
+        chat_completion_response=resp,
+    )
+    assert result.temperature == 0.7
+    assert result.top_p == 0.9
+    assert result.max_output_tokens == 128
+    assert result.instructions == "be terse"
+    assert result.metadata == {"trace": "abc"}
+    assert result.user == "user-123"
+    assert result.truncation == "disabled"
+    assert result.store is True
+    assert result.parallel_tool_calls is True
+
+    # Fields the request never set fall back to the response defaults.
+    result_unset = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={},
+        chat_completion_response=resp,
+    )
+    assert result_unset.temperature is None
+    assert result_unset.metadata == {}
+    assert result_unset.parallel_tool_calls is False
+    assert result_unset.tools == []
+    assert result_unset.text == {}
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_value", "expected"),
+    [
+        ("user", 123, None),
+        ("instructions", 5, None),
+        ("text", "plain", {}),
+        ("truncation", "bogus", None),
+        ("parallel_tool_calls", "maybe", False),
+    ],
+)
+def test_transform_drops_request_params_the_response_cannot_echo(
+    field: str, invalid_value: object, expected: object
+) -> None:
+    request: Final[dict[str, object]] = {"temperature": 0.7, field: invalid_value}
+    response: Final = ModelResponse(
+        id="resp-invalid-echo",
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content="hi", role="assistant"))],
+        model="gpt-4o",
+    )
+
+    result: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request=request,
+        chat_completion_response=response,
+    )
+
+    assert getattr(result, field) == expected, f"invalid {field} value {invalid_value!r}"
+    assert result.temperature == 0.7, f"valid temperature was dropped with invalid {field}"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_bridge_rejects_untranslatable_tool_choice_with_a_400(stream: bool):
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await litellm.aresponses(
+            model="anthropic/claude-haiku-4-5",
+            input="Which fruit is red?",
+            tools=[{"type": "function", "name": "lookup_fruit", "parameters": {"type": "object"}}],
+            tool_choice={"type": "file_search"},
+            stream=stream,
+            api_key="sk-unused",
+        )
+    assert exc_info.value.status_code == 400
+    assert "tool_choice={'type': 'file_search'}" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_convert_response_function_tool_call_keeps_the_index_it_is_given(index: int) -> None:
+    item: Final = ResponseFunctionToolCall(
+        id="fc_x",
+        type="function_call",
+        status="completed",
+        arguments='{"city":"Paris"}',
+        call_id="call_x",
+        name="get_weather",
+    )
+
+    tool_call: Final = (
+        LiteLLMCompletionResponsesConfig.convert_response_function_tool_call_to_chat_completion_tool_call(
+            tool_call_item=item, index=index
+        )
+    )
+
+    assert tool_call["index"] == index
+
+
+@pytest.mark.asyncio
+async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chunks():
+    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+        LiteLLMCompletionStreamingIterator,
+    )
+
+    chat_stream: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "tell me a story"}],
+        mock_response="The codename is AZURE-FALCON-42 and the story is long.",
+        stream=True,
+        api_key="test-key",
+    )
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="gpt-4o-mini",
+        litellm_custom_stream_wrapper=chat_stream,
+        request_input="tell me a story",
+        responses_api_request={},
+        custom_llm_provider="openai",
+    )
+    assert iterator.partial_response_on_disconnect() is None, "nothing relayed yet, nothing to bill"
+    events: Final = [await iterator.__anext__() for _ in range(6)]
+    relayed_text: Final = "".join(
+        getattr(event, "delta", "") for event in events if event.type == "response.output_text.delta"
+    )
+    assert relayed_text, "the bridge should have relayed some text by now"
+
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete_event is not None
+    assert incomplete_event.type == "response.incomplete"
+    assert incomplete_event.response.status == "incomplete"
+    assert incomplete_event.response.usage is not None
+    assert incomplete_event.response.usage.output_tokens == litellm.token_counter(model="gpt-4o-mini", text=relayed_text)
+    assert incomplete_event.response.usage.input_tokens > 0

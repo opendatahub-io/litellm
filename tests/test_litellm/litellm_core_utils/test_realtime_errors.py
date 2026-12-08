@@ -2,6 +2,7 @@ import json
 from typing import cast
 
 import pytest
+from starlette.websockets import WebSocketDisconnect
 
 from litellm.litellm_core_utils.realtime_errors import (
     WEBSOCKET_CLOSE_REASON_MAX_BYTES,
@@ -105,3 +106,32 @@ async def test_close_after_upstream_handshake_refusal_still_closes_when_send_fai
     await close_after_upstream_handshake_refusal(websocket, 500)
 
     assert websocket.closed == (1011, "Upstream realtime handshake rejected with HTTP 500")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "close_error",
+    [
+        RuntimeError('Cannot call "send" once a close message has been sent.'),
+        OSError("client disconnected"),
+        WebSocketDisconnect(code=1006),
+    ],
+)
+async def test_close_after_upstream_handshake_refusal_returns_when_client_already_closed(close_error: Exception):
+    class _ClosedWebSocket(_RecordingWebSocket):
+        def __init__(self) -> None:
+            super().__init__()
+            self.close_attempts: list[int] = []
+
+        async def send_text(self, data: str) -> None:
+            raise OSError("client disconnected")
+
+        async def close(self, code: int = 1000, reason: str | None = None) -> None:
+            self.close_attempts.append(code)
+            raise close_error
+
+    websocket = _ClosedWebSocket()
+
+    await close_after_upstream_handshake_refusal(websocket, 401)
+
+    assert websocket.close_attempts == [1008]
