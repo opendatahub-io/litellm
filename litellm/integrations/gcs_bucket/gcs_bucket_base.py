@@ -1,6 +1,9 @@
 import json
 import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
+
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
@@ -25,6 +28,7 @@ if TYPE_CHECKING:
 else:
     VertexBase = Any
 IAM_AUTH_KEY: Final = "IAM_AUTH"
+_UPLOAD_RESPONSE: Final = TypeAdapter(object)
 
 
 class GCSBucketBase(CustomBatchLogger):
@@ -53,13 +57,13 @@ class GCSBucketBase(CustomBatchLogger):
         if vertex_instance is None:
             vertex_instance = vertex_chat_completion
 
-        _auth_header, vertex_project = await vertex_instance._ensure_access_token_async(
+        _auth_header, vertex_project = await vertex_instance.ensure_access_token_async(
             credentials=service_account_json,
             project_id=None,
             custom_llm_provider="vertex_ai",
         )
 
-        auth_header, _ = vertex_instance._get_token_and_url(
+        auth_header, _ = vertex_instance.get_token_and_url(
             model="gcs-bucket",
             auth_header=_auth_header,
             vertex_credentials=service_account_json,
@@ -89,13 +93,13 @@ class GCSBucketBase(CustomBatchLogger):
         # from Secret Manager.
         project_id: Final = os.getenv("GOOGLE_SECRET_MANAGER_PROJECT_ID")
 
-        _auth_header, vertex_project = vertex_chat_completion._ensure_access_token(
+        _auth_header, vertex_project = vertex_chat_completion.ensure_access_token(
             credentials=self.path_service_account_json,
             project_id=project_id,
             custom_llm_provider="vertex_ai",
         )
 
-        auth_header, _ = vertex_chat_completion._get_token_and_url(
+        auth_header, _ = vertex_chat_completion.get_token_and_url(
             model="gcs-bucket",
             auth_header=_auth_header,
             vertex_credentials=self.path_service_account_json,
@@ -135,7 +139,7 @@ class GCSBucketBase(CustomBatchLogger):
             return bucket_name, object_name
         return bucket_name, object_name
 
-    async def get_gcs_logging_config(self, kwargs: dict[str, Any] | None = {}) -> GCSLoggingConfig:
+    async def get_gcs_logging_config(self, kwargs: Mapping[str, object] | None = None) -> GCSLoggingConfig:
         """
         Returns the bucket and service account this logger was configured with.
         """
@@ -159,7 +163,7 @@ class GCSBucketBase(CustomBatchLogger):
         _in_memory_key: Final = self._get_in_memory_key_for_vertex_instance(credentials)
         if _in_memory_key not in self.vertex_instances:
             vertex_instance: Final = VertexBase()
-            await vertex_instance._ensure_access_token_async(
+            await vertex_instance.ensure_access_token_async(
                 credentials=credentials,
                 project_id=None,
                 custom_llm_provider="vertex_ai",
@@ -178,7 +182,7 @@ class GCSBucketBase(CustomBatchLogger):
         """
         return credentials or IAM_AUTH_KEY
 
-    async def download_gcs_object(self, object_name: str, **kwargs):
+    async def download_gcs_object(self, object_name: str, **kwargs: object):
         """
         Download an object from GCS.
 
@@ -215,7 +219,7 @@ class GCSBucketBase(CustomBatchLogger):
             verbose_logger.error("GCS object download error: %s", str(e))
             return None
 
-    async def delete_gcs_object(self, object_name: str, **kwargs):
+    async def delete_gcs_object(self, object_name: str, **kwargs: object):
         """
         Delete an object from GCS.
         """
@@ -264,7 +268,7 @@ class GCSBucketBase(CustomBatchLogger):
         bucket_name: str,
         object_name: str,
         logging_payload: StandardLoggingPayload | str,
-    ):
+    ) -> object:
         """
         Helper function to make POST request to GCS Bucket in the specified bucket.
         """
@@ -292,4 +296,4 @@ class GCSBucketBase(CustomBatchLogger):
         verbose_logger.debug("GCS Bucket status code %s", response.status_code)
         verbose_logger.debug("GCS Bucket response.text %s", response.text)
 
-        return response.json()
+        return _UPLOAD_RESPONSE.validate_python(response.json())

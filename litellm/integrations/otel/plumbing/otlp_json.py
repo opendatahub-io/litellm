@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
+import requests
 from google.protobuf.json_format import MessageToDict
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.exporter.otlp.proto.http._common import RequestPayloadTooLargeError
@@ -71,12 +72,16 @@ class OTLPJsonSpanExporter(OTLPSpanExporter):
         self,
         endpoint: str | None,
         headers: Mapping[str, str],
+        certificate_file: str | None = None,
+        session: "requests.Session | None" = None,
         *,
         max_request_size: int | None = None,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
             headers={**{key.lower(): value for key, value in headers.items()}, "content-type": JSON_CONTENT_TYPE},
+            certificate_file=certificate_file,
+            session=session,
             max_request_size=max_request_size,
         )
 

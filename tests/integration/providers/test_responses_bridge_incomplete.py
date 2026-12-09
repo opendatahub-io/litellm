@@ -1,12 +1,584 @@
 import json
 import uuid
 from typing import Final
+from unittest.mock import ANY
 
 import httpx
 import pytest
 from integration._support.client import Gateway, list_value, object_value
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
+
+
+@pytest.mark.covers("other.provider_wire.responses_bridge.max_output_tokens_incomplete_maps_to_length")
+def test_chat_over_responses_deployment_returns_length_when_output_tokens_run_out(gateway: Gateway) -> None:
+    identity: Final = "responses-incomplete-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        assert request.headers["authorization"] == "Bearer synthetic-openai-key"
+        body: Final = json.loads(request.body)
+        assert body["model"] == "gpt-5.3-codex"
+        assert body["max_output_tokens"] == 16
+        assert body["reasoning"] == {"effort": "high"}
+        assert body["input"] == [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"explain the plan in detail {identity}"}],
+            }
+        ]
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": f"resp_{identity}",
+                    "object": "response",
+                    "created_at": 1789788253,
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "model": "gpt-5.3-codex",
+                    "output": [{"type": "reasoning", "id": f"rs_{identity}", "summary": []}],
+                    "usage": {"input_tokens": 12, "output_tokens": 16, "total_tokens": 28},
+                }
+            ).encode()
+        )
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-5.3-codex", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": f"explain the plan in detail {identity}"}],
+                "reasoning_effort": "high",
+                "max_completion_tokens": 16,
+            },
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert len(tuple(request for request in wire.drain() if request.method == "POST")) == 1
+        assert [choice["finish_reason"] for choice in body["choices"]] == ["length"], response.text
+        assert body["choices"][0]["message"]["content"] == "", response.text
+        assert body["choices"][0]["message"]["role"] == "assistant", response.text
+        assert body["usage"]["prompt_tokens"] == 12 and body["usage"]["completion_tokens"] == 16, response.text
+        assert body["usage"]["total_tokens"] == 28, response.text
+
+
+@pytest.mark.covers("other.provider_wire.responses_bridge.sub_minimum_max_tokens_clamped_to_provider_floor")
+def test_messages_over_responses_deployment_with_max_tokens_1_is_clamped_to_16_instead_of_400(gateway: Gateway) -> None:
+    identity: Final = "responses-clamp-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        assert request.headers["authorization"] == "Bearer synthetic-openai-key"
+        body: Final = json.loads(request.body)
+        assert body["model"] == "gpt-5.4"
+        if body["max_output_tokens"] < 16:
+            return Reply(
+                status=400,
+                body=json.dumps(
+                    {
+                        "error": {
+                            "message": "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16, but got 1 instead.",
+                            "type": "invalid_request_error",
+                            "param": "max_output_tokens",
+                            "code": "integer_below_min_value",
+                        }
+                    }
+                ).encode(),
+            )
+        assert body["max_output_tokens"] == 16
+        assert body["input"] == [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"warmup probe {identity}"}],
+            }
+        ]
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": f"resp_{identity}",
+                    "object": "response",
+                    "created_at": 1789788253,
+                    "status": "completed",
+                    "model": "gpt-5.4",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": f"msg_{identity}",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 12, "output_tokens": 1, "total_tokens": 13},
+                }
+            ).encode()
+        )
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-5.4", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/messages",
+            {
+                "model": model,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": f"warmup probe {identity}"}],
+            },
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert len(tuple(request for request in wire.drain() if request.method == "POST")) == 1
+        assert body["role"] == "assistant", response.text
+        assert body["content"] == [{"type": "text", "text": "ok"}], response.text
+        assert body["stop_reason"] == "end_turn", response.text
+
+
+@pytest.mark.covers("providers.responses_bridge.sub_minimum_max_tokens_is_raised_to_the_openai_floor")
+def test_messages_over_responses_deployment_with_max_tokens_one_reaches_openai_as_sixteen(gateway: Gateway) -> None:
+    identity: Final = "responses-min-tokens-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        assert request.headers["authorization"] == "Bearer synthetic-openai-key"
+        body: Final = json.loads(request.body)
+        assert body["model"] == "gpt-5.6-sol"
+        assert body["max_output_tokens"] == 16, body
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": f"resp_{identity}",
+                    "object": "response",
+                    "created_at": 1789788253,
+                    "status": "completed",
+                    "model": "gpt-5.6-sol",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": f"msg_{identity}",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 9, "output_tokens": 1, "total_tokens": 10},
+                }
+            ).encode()
+        )
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-5.6-sol", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/messages",
+            {
+                "model": model,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": f"warmup {identity}"}],
+            },
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert len(tuple(request for request in wire.drain() if request.method == "POST")) == 1
+        assert body["content"] == [{"type": "text", "text": "ok"}], response.text
+        assert body["usage"]["input_tokens"] == 9 and body["usage"]["output_tokens"] == 1, response.text
+
+
+def test_chat_over_responses_deployment_merges_message_and_function_call(gateway: Gateway) -> None:
+    identity: Final = "responses-bridge-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "resp_weather",
+                    "object": "response",
+                    "created_at": 1789788253,
+                    "status": "completed",
+                    "model": "gpt-6-sol",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_weather",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "Let me check the weather.",
+                                    "annotations": [],
+                                }
+                            ],
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "get_weather",
+                            "arguments": '{"city":"Paris"}',
+                            "status": "completed",
+                        },
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                }
+            ).encode()
+        )
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-6-sol", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": f"What is the weather in Paris? {identity}"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get the weather for a city.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                                "required": ["city"],
+                            },
+                        },
+                    }
+                ],
+                "cache": {"no-cache": True},
+            },
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert body["choices"] == [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Let me check the weather.",
+                    "tool_calls": [
+                        {
+                            "id": "fc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city":"Paris"}',
+                            },
+                            "index": 0,
+                        }
+                    ],
+                    "provider_specific_fields": {"openai_responses_replay": ANY},
+                },
+            }
+        ], response.text
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
+
+
+def test_chat_over_responses_deployment_keeps_reasoning_with_merged_tool_call(gateway: Gateway) -> None:
+    identity: Final = "responses-bridge-reasoning-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "resp_weather_reasoning",
+                    "object": "response",
+                    "created_at": 1789788253,
+                    "status": "completed",
+                    "model": "gpt-6-sol",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_weather_reasoning",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "Let me check the weather.",
+                                    "annotations": [],
+                                }
+                            ],
+                        },
+                        {
+                            "type": "reasoning",
+                            "id": "rs_weather",
+                            "summary": [{"type": "summary_text", "text": "Checking the forecast."}],
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "get_weather",
+                            "arguments": '{"city":"Paris"}',
+                            "status": "completed",
+                        },
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                }
+            ).encode()
+        )
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-6-sol", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": f"What is the weather in Paris? {identity}"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get the weather for a city.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                                "required": ["city"],
+                            },
+                        },
+                    }
+                ],
+                "cache": {"no-cache": True},
+            },
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert body["choices"] == [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Let me check the weather.",
+                    "reasoning_content": "Checking the forecast.",
+                    "reasoning_items": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_weather",
+                            "summary": [{"type": "summary_text", "text": "Checking the forecast."}],
+                        }
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": "fc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city":"Paris"}',
+                            },
+                            "index": 0,
+                        }
+                    ],
+                    "provider_specific_fields": {"openai_responses_replay": ANY},
+                },
+            }
+        ], response.text
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
+
+
+def test_chat_over_responses_deployment_returns_tool_call_only_reply_as_one_choice(gateway: Gateway) -> None:
+    identity: Final = "responses-bridge-tool-only-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "resp_weather_tool_only",
+                    "object": "response",
+                    "created_at": 1789788253,
+                    "status": "completed",
+                    "model": "gpt-6-sol",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "get_weather",
+                            "arguments": '{"city":"Paris"}',
+                            "status": "completed",
+                        }
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                }
+            ).encode()
+        )
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-6-sol", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": f"What is the weather in Paris? {identity}"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get the weather for a city.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                                "required": ["city"],
+                            },
+                        },
+                    }
+                ],
+                "cache": {"no-cache": True},
+            },
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert body["choices"] == [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "fc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city":"Paris"}',
+                            },
+                            "index": 0,
+                        }
+                    ],
+                    "provider_specific_fields": {"openai_responses_replay": ANY},
+                },
+            }
+        ], response.text
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
+
+
+def test_chat_over_responses_deployment_merges_function_call_followed_by_message(gateway: Gateway) -> None:
+    identity: Final = "responses-bridge-tool-then-message-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "resp_weather_tool_then_message",
+                    "object": "response",
+                    "created_at": 1789788253,
+                    "status": "completed",
+                    "model": "gpt-6-sol",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "get_weather",
+                            "arguments": '{"city":"Paris"}',
+                            "status": "completed",
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_after_tool",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "After the tool.", "annotations": []}],
+                        },
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                }
+            ).encode()
+        )
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-6-sol", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": f"What is the weather in Paris? {identity}"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get the weather for a city.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                                "required": ["city"],
+                            },
+                        },
+                    }
+                ],
+                "cache": {"no-cache": True},
+            },
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert body["choices"] == [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "After the tool.",
+                    "tool_calls": [
+                        {
+                            "id": "fc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city":"Paris"}',
+                            },
+                            "index": 0,
+                        }
+                    ],
+                    "provider_specific_fields": {"openai_responses_replay": ANY},
+                },
+            }
+        ], response.text
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
 
 
 _WEATHER_TOOL: Final[dict[str, JsonValue]] = {
@@ -50,7 +622,6 @@ _TWO_MESSAGES_THEN_CALL: Final = (
 )
 
 
-@pytest.mark.covers("other.provider_wire.responses_bridge.two_messages_and_function_call_fold_into_one_choice")
 def test_chat_over_responses_deployment_folds_two_messages_and_function_call_into_one_choice(
     gateway: Gateway,
 ) -> None:
@@ -105,6 +676,7 @@ def test_chat_over_responses_deployment_folds_two_messages_and_function_call_int
                             "index": 0,
                         }
                     ],
+                    "provider_specific_fields": {"openai_responses_replay": ANY},
                 },
             }
         ], response.text
@@ -117,7 +689,6 @@ _COMMENTARY_THEN_FINAL_ANSWER: Final = (
 )
 
 
-@pytest.mark.covers("other.provider_wire.responses_bridge.commentary_and_final_answer_fold_into_one_choice")
 def test_chat_over_responses_deployment_folds_commentary_and_final_answer_into_one_choice(
     gateway: Gateway,
 ) -> None:
@@ -164,6 +735,7 @@ def test_chat_over_responses_deployment_folds_commentary_and_final_answer_into_o
                 "message": {
                     "role": "assistant",
                     "content": 'Let me answer that.{"city": "Paris", "summary": "Sunny, 21C"}',
+                    "provider_specific_fields": {"phase": "final_answer", "openai_responses_replay": ANY},
                 },
             }
         ], response.text
@@ -241,7 +813,6 @@ def _responses_body(response_id: str, output: tuple[dict[str, JsonValue], ...]) 
     ).encode()
 
 
-@pytest.mark.covers("other.provider_wire.responses_bridge.reasoning_messages_and_call_fold_into_one_choice")
 def test_chat_over_responses_deployment_folds_reasoning_two_messages_and_function_call_into_one_choice(
     gateway: Gateway,
 ) -> None:
@@ -279,13 +850,13 @@ def test_chat_over_responses_deployment_folds_reasoning_two_messages_and_functio
                     "reasoning_content": "Checking the forecast.",
                     "reasoning_items": [_REASONING_ITEM],
                     "tool_calls": _TWO_CALLS_CHAT_SHAPE[:1],
+                    "provider_specific_fields": {"openai_responses_replay": ANY},
                 },
             }
         ], response.text
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
 
 
-@pytest.mark.covers("other.provider_wire.responses_bridge.message_and_two_calls_fold_numbered_0_1")
 def test_chat_over_responses_deployment_folds_message_and_two_function_calls_into_one_choice(
     gateway: Gateway,
 ) -> None:
@@ -321,6 +892,7 @@ def test_chat_over_responses_deployment_folds_message_and_two_function_calls_int
                     "role": "assistant",
                     "content": "Checking both.",
                     "tool_calls": _TWO_CALLS_CHAT_SHAPE,
+                    "provider_specific_fields": {"openai_responses_replay": ANY},
                 },
             }
         ], response.text
@@ -427,7 +999,6 @@ def _sse_payloads(lines: list[str]) -> list[dict[str, JsonValue]]:
     return [json.loads(line[6:]) for line in lines if line.startswith("data: ") and line != "data: [DONE]"]
 
 
-@pytest.mark.covers("other.provider_wire.responses_bridge.stream_two_messages_and_call_fold_into_one_choice")
 def test_chat_stream_over_responses_deployment_folds_two_messages_and_function_call_into_one_choice(
     gateway: Gateway,
 ) -> None:
@@ -509,7 +1080,6 @@ def test_chat_stream_over_responses_deployment_folds_two_messages_and_function_c
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
 
 
-@pytest.mark.covers("other.provider_wire.responses_bridge.stream_commentary_and_final_answer_fold_into_one_choice")
 def test_chat_stream_over_responses_deployment_folds_commentary_and_final_answer_into_one_choice(
     gateway: Gateway,
 ) -> None:
@@ -619,7 +1189,6 @@ def _stream_tool_calls(deltas: list[dict[str, JsonValue]]) -> list[dict[str, Jso
     ]
 
 
-@pytest.mark.covers("other.provider_wire.responses_bridge.stream_reasoning_messages_and_call_fold_into_one_choice")
 def test_chat_stream_over_responses_deployment_folds_reasoning_two_messages_and_function_call_into_one_choice(
     gateway: Gateway,
 ) -> None:
@@ -680,7 +1249,6 @@ def test_chat_stream_over_responses_deployment_folds_reasoning_two_messages_and_
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
 
 
-@pytest.mark.covers("other.provider_wire.responses_bridge.stream_message_and_two_calls_fold_numbered_0_1")
 def test_chat_stream_over_responses_deployment_folds_message_and_two_function_calls_into_one_choice(
     gateway: Gateway,
 ) -> None:
@@ -737,4 +1305,113 @@ def test_chat_stream_over_responses_deployment_folds_message_and_two_function_ca
         }
         assert arguments_by_index == {0: '{"city":"Paris"}', 1: '{"city":"Paris","tz":"CET"}'}, choices
         assert [choice["finish_reason"] for choice in choices if choice.get("finish_reason")] == ["tool_calls"], choices
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
+
+
+_TWO_FINAL_ANSWERS: Final = (
+    _message_item("msg_final_first", '{"city":"Paris"}', phase="final_answer"),
+    _message_item("msg_final_second", '{"city":"Paris"}', phase="final_answer"),
+)
+
+_CITY_RESPONSE_FORMAT: Final[dict[str, JsonValue]] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "answer",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def test_chat_over_responses_deployment_with_json_schema_returns_first_of_two_final_answers(
+    gateway: Gateway,
+) -> None:
+    """gpt-5.4-mini answered a strict json_schema request on /responses with two final_answer items,
+    each the whole document (captured 2026-10-14); a chat client must get one parseable document."""
+    identity: Final = "responses-bridge-json-schema-two-finals-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        assert json.loads(request.body)["text"]["format"]["type"] == "json_schema", request.body
+        return Reply(body=_responses_body("resp_two_finals", _TWO_FINAL_ANSWERS))
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-5.4-mini", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": f"What is the capital of France? {identity}"}],
+                "response_format": _CITY_RESPONSE_FORMAT,
+                "cache": {"no-cache": True},
+            },
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert body["choices"] == [
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": '{"city":"Paris"}',
+                    "provider_specific_fields": {"phase": "final_answer"},
+                },
+            }
+        ], response.text
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
+
+
+def test_chat_stream_over_responses_deployment_with_json_schema_streams_first_of_two_final_answers(
+    gateway: Gateway,
+) -> None:
+    identity: Final = "responses-bridge-json-schema-two-finals-stream-" + uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.method == "POST" and request.target == "/responses", request.target
+        upstream_body: Final = json.loads(request.body)
+        assert upstream_body["stream"] is True, request.body
+        assert upstream_body["text"]["format"]["type"] == "json_schema", request.body
+        return _stream_reply(
+            "resp_two_finals_stream",
+            _TWO_FINAL_ANSWERS,
+            (
+                *_message_item_frames(0, _TWO_FINAL_ANSWERS[0]),
+                *_message_item_frames(1, _TWO_FINAL_ANSWERS[1]),
+            ),
+        )
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/responses/gpt-5.4-mini", api_base=wire.url, api_key="synthetic-openai-key"
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": f"What is the capital of France? {identity}"}],
+                "response_format": _CITY_RESPONSE_FORMAT,
+                "stream": True,
+                "cache": {"no-cache": True},
+            },
+        )
+        assert response.status_code == 200, response.text
+        choices: Final = _stream_choices(response)
+        assert [choice["index"] for choice in choices] == [0] * len(choices), choices
+        deltas: Final = [object_value(choice["delta"]) for choice in choices]
+        assert "".join(str(delta["content"]) for delta in deltas if delta.get("content")) == '{"city":"Paris"}', choices
+        assert [choice["finish_reason"] for choice in choices if choice.get("finish_reason")] == ["stop"], choices
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]
